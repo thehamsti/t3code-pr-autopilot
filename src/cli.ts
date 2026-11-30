@@ -10,8 +10,9 @@ import { log } from "./logger.ts";
 import { Orchestrator } from "./orchestrator.ts";
 import { buildEnvironments } from "./environments.ts";
 import { StateStore } from "./state.ts";
-import type { AppConfig, ModelSelectionStrategy } from "./types.ts";
+import type { AppConfig, ModelSelectionStrategy, UpdateChannel } from "./types.ts";
 import { makePrKey } from "./types.ts";
+import packageJson from "../package.json";
 import { selfUpdate } from "./update.ts";
 import { startWebhookServer } from "./webhook.ts";
 
@@ -41,7 +42,10 @@ COMMANDS
   cleanup          Clean up merged PR sessions/worktrees (or --pr owner/repo#num to force one)
   requeue          Queue a resume message for tracked sessions (--pr owner/repo#1,owner/repo#2)
   install-service  Write systemd user units for this checkout, plus an optional auto-update timer (Linux)
-  self-update      Fast-forward to origin, verify (install, typecheck, test), then optionally --restart <unit>
+                   --channel release (default: latest vX.Y.Z tag) | branch (tip of the checked-out branch)
+  self-update      Move to the newest --channel revision after verifying it (install, typecheck, test),
+                   then optionally --restart <unit>
+  version          Print the version (also -v / --version)
   setup-webhook    Register a GitHub webhook via \`gh api\` with all required PR/CI/MQ events
   print-config     Print effective merged configuration (secrets redacted)
 
@@ -191,6 +195,7 @@ export function renderUpdateUnits(opts: {
   bunPath: string;
   pathDirs: string[];
   intervalMinutes: number;
+  channel: UpdateChannel;
 }): { service: string; timer: string } {
   return {
     service: `[Unit]
@@ -200,7 +205,7 @@ Description=t3code-pr-autopilot: pull, verify and deploy new commits
 Type=oneshot
 WorkingDirectory=${opts.workingDirectory}
 Environment=PATH=${opts.pathDirs.join(":")}
-ExecStart=${opts.bunPath} run ${join(opts.workingDirectory, "src", "cli.ts")} self-update --restart ${SERVICE_NAME}
+ExecStart=${opts.bunPath} run ${join(opts.workingDirectory, "src", "cli.ts")} self-update --channel ${opts.channel} --restart ${SERVICE_NAME}
 `,
     timer: `[Unit]
 Description=Check for t3code-pr-autopilot updates every ${opts.intervalMinutes} minutes
@@ -219,7 +224,13 @@ WantedBy=timers.target
 const SERVICE_NAME = "t3code-pr-autopilot";
 const UPDATE_INTERVAL_MINUTES = 15;
 
-function installSystemdService(configPath: string | undefined): void {
+export function parseUpdateChannel(value: string | boolean | undefined): UpdateChannel {
+  if (value === undefined || value === "release") return "release";
+  if (value === "branch") return "branch";
+  throw new Error(`Unknown update channel ${String(value)}; use "release" or "branch"`);
+}
+
+function installSystemdService(configPath: string | undefined, channel: UpdateChannel): void {
   const missing = ["gh", "t3", "git"].filter((bin) => !Bun.which(bin));
   if (missing.length > 0) {
     throw new Error(`install-service needs ${missing.join(", ")} on PATH`);
@@ -245,6 +256,7 @@ function installSystemdService(configPath: string | undefined): void {
     bunPath,
     pathDirs,
     intervalMinutes: UPDATE_INTERVAL_MINUTES,
+    channel,
   });
   const updateServicePath = join(unitDir, `${SERVICE_NAME}-update.service`);
   const updateTimerPath = join(unitDir, `${SERVICE_NAME}-update.timer`);
@@ -278,6 +290,8 @@ async function main(): Promise<void> {
       strategy: { type: "string" },
       "no-poll": { type: "boolean" },
       restart: { type: "string" },
+      channel: { type: "string" },
+      version: { type: "boolean", short: "v" },
       repo: { type: "string" },
       org: { type: "string" },
       url: { type: "string" },
@@ -287,6 +301,11 @@ async function main(): Promise<void> {
   });
 
   const command = positionals[0] ?? "start";
+  if (values.version || command === "version") {
+    console.log(packageJson.version);
+    return;
+  }
+
   if (values.help || command === "help") {
     printHelp();
     return;
@@ -295,13 +314,20 @@ async function main(): Promise<void> {
   const github = new GhCliGitHubClient();
 
   if (command === "install-service") {
-    installSystemdService(typeof values.config === "string" ? values.config : undefined);
+    installSystemdService(
+      typeof values.config === "string" ? values.config : undefined,
+      parseUpdateChannel(values.channel),
+    );
     return;
   }
 
   if (command === "self-update") {
     const restart = typeof values.restart === "string" ? values.restart : null;
-    const result = await selfUpdate(resolve(import.meta.dir, ".."), restart);
+    const result = await selfUpdate(
+      resolve(import.meta.dir, ".."),
+      parseUpdateChannel(values.channel),
+      restart,
+    );
     console.log(JSON.stringify(result));
     return;
   }

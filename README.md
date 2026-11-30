@@ -84,13 +84,20 @@ The unit pins the current paths of `bun`, `gh`, `t3` and `git`; re-run `install-
 
 ### Auto-update (optional)
 
-`install-service` also writes `t3code-pr-autopilot-update.timer`. Enable it to track the checkout's branch on GitHub:
+`install-service` also writes `t3code-pr-autopilot-update.timer`. Enable it:
 
 ```bash
 systemctl --user enable --now t3code-pr-autopilot-update.timer
 ```
 
-Every 15 minutes it runs `self-update`: fetch `origin`, and if the branch moved forward, check out the new revision in a scratch worktree and run `bun install --frozen-lockfile`, `typecheck` and the tests there. Only a revision that passes is fast-forwarded into the checkout and the daemon restarted. It skips the update when the checkout has local commits or uncommitted changes to tracked files, so edits you make on the server are never overwritten.
+Every 15 minutes it runs `self-update` on one of two channels, picked with `install-service --channel`:
+
+- **`release`** (default): the newest `vX.Y.Z` tag. Releases are cut from `main` after CI passes.
+- **`branch`**: the tip of the branch the checkout is on, for running unreleased changes.
+
+When the target moved forward, the new revision is checked out in a scratch worktree, where `bun install --frozen-lockfile`, `typecheck` and the tests run. Only a revision that passes is deployed and the daemon restarted. Updates are skipped when the checkout has uncommitted changes to tracked files or the target isn't ahead of the current commit, so edits you make on the server are never overwritten.
+
+To start on the latest release right away: `git fetch --tags && git checkout "$(git tag --list 'v*' --sort=-v:refname | head -1)"`.
 
 ## Webhooks (optional, for real-time reaction)
 
@@ -154,7 +161,8 @@ Most scalar keys can also be set through environment variables (`GITHUB_USER`, `
 | `bun run src/cli.ts cleanup [--pr owner/repo#1]` | Clean up sessions for merged PRs |
 | `bun run src/cli.ts setup-webhook ...` | Create or update GitHub webhooks |
 | `bun run install-service` | Write the systemd user units (daemon + auto-update timer) |
-| `bun run src/cli.ts self-update [--restart <unit>]` | Fast-forward to a verified `origin` revision |
+| `bun run src/cli.ts self-update [--channel release\|branch] [--restart <unit>]` | Move to a newer verified release or branch tip |
+| `bun run src/cli.ts --version` | Print the installed version |
 | `bun run src/cli.ts print-config` | Effective config, secrets redacted |
 
 HTTP: `POST /webhook`, `GET /health`, `GET /status` (per-host busy/capacity, queue, sessions), `POST /poll`.
@@ -171,6 +179,8 @@ HTTP: `POST /webhook`, `GET /health`, `GET /status` (per-host busy/capacity, que
 bun run typecheck
 bun test
 ```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the pull request and release process. Releases and their notes are on the [releases page](https://github.com/thehamsti/t3code-pr-autopilot/releases).
 
 ## Security
 

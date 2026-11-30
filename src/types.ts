@@ -9,6 +9,8 @@ export type TriggerKind =
 
 export type ModelSelectionStrategy = "round-robin" | "random" | "ordered";
 
+export type UpdateChannel = "release" | "branch";
+
 export type SessionCleanupMode = "archive" | "settle" | "none";
 
 export interface ModelProfile {
