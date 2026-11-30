@@ -18,7 +18,7 @@ function writeProject(dir: string, testBody: string): void {
 
 describe("selfUpdate", () => {
   test("fast-forwards to a verified revision and refuses one whose tests fail", async () => {
-    const root = mkdtempSync(join(tmpdir(), "gh-listen-selfupdate-"));
+    const root = mkdtempSync(join(tmpdir(), "t3code-pr-autopilot-selfupdate-"));
     try {
       const origin = join(root, "origin.git");
       const seed = join(root, "seed");
@@ -57,13 +57,13 @@ describe("selfUpdate", () => {
 describe("renderUpdateUnits", () => {
   test("runs self-update on a timer and restarts the daemon unit", () => {
     const { service, timer } = renderUpdateUnits({
-      workingDirectory: "/opt/gh-listen-and-act",
+      workingDirectory: "/opt/t3code-pr-autopilot",
       bunPath: "/usr/bin/bun",
       pathDirs: ["/usr/bin"],
       intervalMinutes: 15,
     });
     expect(service).toContain(
-      "ExecStart=/usr/bin/bun run /opt/gh-listen-and-act/src/cli.ts self-update --restart gh-listen-and-act",
+      "ExecStart=/usr/bin/bun run /opt/t3code-pr-autopilot/src/cli.ts self-update --restart t3code-pr-autopilot",
     );
     expect(timer).toContain("OnUnitActiveSec=15min");
   });

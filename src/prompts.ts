@@ -1,7 +1,7 @@
 import type { ActionMode, PromptConfig, TriggerEvent } from "./types.ts";
 
 const DISPATCHER_RULE =
-  "Monitoring is done by the gh-listen-and-act dispatcher, which caps concurrent agent sessions per host. Do NOT call `watch_pull_request`, sleep, or poll CI. If you are already watching this PR, call `unwatch_pull_request`. After pushing, end your turn; you will get a follow-up message here when CI fails, review feedback arrives, the merge queue rejects the PR, or it merges.";
+  "Monitoring is done by the t3code-pr-autopilot dispatcher, which caps concurrent agent sessions per host. Do NOT call `watch_pull_request`, sleep, or poll CI. If you are already watching this PR, call `unwatch_pull_request`. After pushing, end your turn; you will get a follow-up message here when CI fails, review feedback arrives, the merge queue rejects the PR, or it merges.";
 
 const FULL_STOP_GOAL =
   "Fix all review comments, requested changes, and failing CI, verify/prove the fixes, and leave the PR ready to merge WITHOUT merging it.";

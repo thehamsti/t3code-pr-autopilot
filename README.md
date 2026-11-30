@@ -1,14 +1,16 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# gh-listen-and-act
+# t3code-pr-autopilot
 
-Watches every open pull request you authored and dispatches [T3 Code](https://t3.codes) agent sessions to deal with what blocks them:
+Autopilot for your pull requests in [T3 Code](https://t3.codes): it watches every open PR you authored and dispatches T3 Code agent sessions (Claude Code, Codex, Gemini, or any provider you have in T3) to deal with what blocks them:
 
 - **Review feedback or failing CI** → a *full stop* session fixes every comment and check and leaves the PR ready, without merging.
 - **Merge queue failure** → a *full send* session fixes it and gets the PR merged.
 - **PR merged** → the session is archived and its git worktree and branch are removed.
 
 Work is queued and balanced across one or more machines running T3 Code (this host plus any number of SSH hosts), with a per-host cap that shrinks when the host is busy.
+
+> Community project, not affiliated with or endorsed by the T3 Code team.
 
 ## How it works
 
@@ -40,8 +42,8 @@ Agents do not watch PRs themselves: they push and end their turn, and the dispat
 ## Setup
 
 ```bash
-git clone https://github.com/thehamsti/gh-listen-and-act.git
-cd gh-listen-and-act
+git clone https://github.com/thehamsti/t3code-pr-autopilot.git
+cd t3code-pr-autopilot
 bun install
 
 cp config.example.json config.local.json
@@ -71,21 +73,21 @@ bun run start
 ### Run as a service (Linux, systemd)
 
 ```bash
-bun run install-service             # writes ~/.config/systemd/user/gh-listen-and-act.service
+bun run install-service             # writes ~/.config/systemd/user/t3code-pr-autopilot.service
 systemctl --user daemon-reload
-systemctl --user enable --now gh-listen-and-act
+systemctl --user enable --now t3code-pr-autopilot
 loginctl enable-linger "$USER"      # keep running after logout
-journalctl --user -u gh-listen-and-act -f
+journalctl --user -u t3code-pr-autopilot -f
 ```
 
 The unit pins the current paths of `bun`, `gh`, `t3` and `git`; re-run `install-service` after moving the checkout or upgrading those tools.
 
 ### Auto-update (optional)
 
-`install-service` also writes `gh-listen-and-act-update.timer`. Enable it to track the checkout's branch on GitHub:
+`install-service` also writes `t3code-pr-autopilot-update.timer`. Enable it to track the checkout's branch on GitHub:
 
 ```bash
-systemctl --user enable --now gh-listen-and-act-update.timer
+systemctl --user enable --now t3code-pr-autopilot-update.timer
 ```
 
 Every 15 minutes it runs `self-update`: fetch `origin`, and if the branch moved forward, check out the new revision in a scratch worktree and run `bun install --frozen-lockfile`, `typecheck` and the tests there. Only a revision that passes is fast-forwarded into the checkout and the daemon restarted. It skips the update when the checkout has local commits or uncommitted changes to tracked files, so edits you make on the server are never overwritten.
@@ -112,7 +114,7 @@ Deliveries are verified with `X-Hub-Signature-256` and deduplicated by `X-GitHub
 
 ## Configuration reference
 
-Config is read from `--config <path>`, `$GH_LISTEN_CONFIG`, `./config.local.json`, `./config.json`, or `~/.config/gh-listen-and-act/config.json` (first found). Built-in defaults apply to anything left out.
+Config is read from `--config <path>`, `$T3CODE_PR_AUTOPILOT_CONFIG`, `./config.local.json`, `./config.json`, or `~/.config/t3code-pr-autopilot/config.json` (first found). Built-in defaults apply to anything left out.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -136,7 +138,7 @@ Config is read from `--config <path>`, `$GH_LISTEN_CONFIG`, `./config.local.json
 | `sessionCleanupMode` | `archive` | `archive`, `settle`, or `none` |
 | `host` / `port` | `127.0.0.1` / `8797` | Webhook server bind address |
 | `webhookSecret` | `""` | HMAC secret; also `$GITHUB_WEBHOOK_SECRET` |
-| `stateDbPath` | `~/.local/state/gh-listen-and-act/state.db` | Queue, sessions and dedupe state |
+| `stateDbPath` | `~/.local/state/t3code-pr-autopilot/state.db` | Queue, sessions and dedupe state |
 
 Most scalar keys can also be set through environment variables (`GITHUB_USER`, `POLL_INTERVAL_SECONDS`, `INCLUDE_REPOS`, `DRY_RUN`, ...); see `src/config.ts`.
 
@@ -169,6 +171,10 @@ HTTP: `POST /webhook`, `GET /health`, `GET /status` (per-host busy/capacity, que
 bun run typecheck
 bun test
 ```
+
+## Security
+
+See [SECURITY.md](SECURITY.md) to report a vulnerability privately.
 
 ## License
 

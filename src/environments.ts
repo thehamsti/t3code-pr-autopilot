@@ -45,7 +45,7 @@ export function sshRunner(host: string, remotePath = REMOTE_PATH_PREFIX): Runner
         "-o",
         "ControlMaster=auto",
         "-o",
-        "ControlPath=~/.ssh/gh-listen-%C",
+        "ControlPath=~/.ssh/t3pa-%C",
         "-o",
         "ControlPersist=10m",
         host,

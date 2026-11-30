@@ -14,7 +14,7 @@ async function git(repoDir: string, ...args: string[]): Promise<string> {
 }
 
 async function verifyRevision(repoDir: string, rev: string): Promise<string | null> {
-  const dir = mkdtempSync(join(tmpdir(), "gh-listen-update-"));
+  const dir = mkdtempSync(join(tmpdir(), "t3code-pr-autopilot-update-"));
   try {
     await git(repoDir, "worktree", "add", "--detach", dir, rev);
     for (const step of [
@@ -58,6 +58,6 @@ export async function selfUpdate(repoDir: string, serviceName: string | null): P
   if (serviceName) {
     await execOrThrow(["systemctl", "--user", "restart", serviceName], { timeoutMs: 60_000 });
   }
-  log.info("Updated gh-listen-and-act", { from: head, to: remote, restarted: serviceName });
+  log.info("Updated t3code-pr-autopilot", { from: head, to: remote, restarted: serviceName });
   return { kind: "updated", from: head, to: remote };
 }

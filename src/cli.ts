@@ -28,7 +28,7 @@ const WEBHOOK_EVENTS = [
 ];
 
 function printHelp(): void {
-  console.log(`gh-listen-and-act — Automated GitHub PR watcher & T3 Code session dispatcher
+  console.log(`t3code-pr-autopilot — Automated GitHub PR watcher & T3 Code session dispatcher
 
 USAGE
   bun run src/cli.ts <command> [options]
@@ -168,7 +168,7 @@ export function renderSystemdUnit(opts: {
 }): string {
   const configArg = opts.configPath ? ` --config ${resolve(opts.configPath)}` : "";
   return `[Unit]
-Description=gh-listen-and-act: dispatch T3 Code agents for PR feedback, CI and merge queue failures
+Description=t3code-pr-autopilot: dispatch T3 Code agents for PR feedback, CI and merge queue failures
 After=network-online.target
 Wants=network-online.target
 
@@ -194,7 +194,7 @@ export function renderUpdateUnits(opts: {
 }): { service: string; timer: string } {
   return {
     service: `[Unit]
-Description=gh-listen-and-act: pull, verify and deploy new commits
+Description=t3code-pr-autopilot: pull, verify and deploy new commits
 
 [Service]
 Type=oneshot
@@ -203,7 +203,7 @@ Environment=PATH=${opts.pathDirs.join(":")}
 ExecStart=${opts.bunPath} run ${join(opts.workingDirectory, "src", "cli.ts")} self-update --restart ${SERVICE_NAME}
 `,
     timer: `[Unit]
-Description=Check for gh-listen-and-act updates every ${opts.intervalMinutes} minutes
+Description=Check for t3code-pr-autopilot updates every ${opts.intervalMinutes} minutes
 
 [Timer]
 OnBootSec=5min
@@ -216,7 +216,7 @@ WantedBy=timers.target
   };
 }
 
-const SERVICE_NAME = "gh-listen-and-act";
+const SERVICE_NAME = "t3code-pr-autopilot";
 const UPDATE_INTERVAL_MINUTES = 15;
 
 function installSystemdService(configPath: string | undefined): void {
@@ -234,7 +234,7 @@ function installSystemdService(configPath: string | undefined): void {
     ]),
   ];
   const unitDir = join(homedir(), ".config", "systemd", "user");
-  const unitPath = join(unitDir, "gh-listen-and-act.service");
+  const unitPath = join(unitDir, "t3code-pr-autopilot.service");
   mkdirSync(unitDir, { recursive: true });
   rmSync(unitPath, { force: true });
   const workingDirectory = resolve(import.meta.dir, "..");
@@ -255,8 +255,8 @@ function installSystemdService(configPath: string | undefined): void {
   console.log(`Wrote ${updateTimerPath}`);
   console.log("Enable them with:");
   console.log("  systemctl --user daemon-reload");
-  console.log("  systemctl --user enable --now gh-listen-and-act");
-  console.log("  systemctl --user enable --now gh-listen-and-act-update.timer   # optional auto-update");
+  console.log("  systemctl --user enable --now t3code-pr-autopilot");
+  console.log("  systemctl --user enable --now t3code-pr-autopilot-update.timer   # optional auto-update");
   console.log("  loginctl enable-linger \"$USER\"   # keep it running while logged out");
 }
 

@@ -388,7 +388,7 @@ export class Orchestrator {
       await env.t3.sendMessage(
         victim.threadId,
         [
-          "Load shedding by gh-listen-and-act: this host is overloaded, so the test/build processes in your worktree were stopped.",
+          "Load shedding by t3code-pr-autopilot: this host is overloaded, so the test/build processes in your worktree were stopped.",
           "Stop work now and end your turn without restarting them. The scheduler will resume this thread with a follow-up message once a slot frees up.",
         ].join("\n"),
       );

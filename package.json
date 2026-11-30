@@ -1,5 +1,5 @@
 {
-  "name": "gh-listen-and-act",
+  "name": "t3code-pr-autopilot",
   "version": "0.1.0",
   "type": "module",
   "scripts": {
@@ -20,10 +20,10 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/thehamsti/gh-listen-and-act.git"
+    "url": "git+https://github.com/thehamsti/t3code-pr-autopilot.git"
   },
   "bin": {
-    "gh-listen-and-act": "src/cli.ts"
+    "t3code-pr-autopilot": "src/cli.ts"
   },
   "private": true
 }

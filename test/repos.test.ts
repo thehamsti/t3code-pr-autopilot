@@ -6,8 +6,8 @@ import { discoverLocalRepos, parseGitHubRepoFromRemoteUrl } from "../src/repos.t
 
 describe("parseGitHubRepoFromRemoteUrl", () => {
   test("parses SSH, HTTPS, and ssh:// GitHub URLs", () => {
-    expect(parseGitHubRepoFromRemoteUrl("git@github.com:octocat/gh-listen-and-act.git")).toBe(
-      "octocat/gh-listen-and-act",
+    expect(parseGitHubRepoFromRemoteUrl("git@github.com:octocat/t3code-pr-autopilot.git")).toBe(
+      "octocat/t3code-pr-autopilot",
     );
     expect(
       parseGitHubRepoFromRemoteUrl("https://github.com/acme/widgets.git"),
@@ -24,7 +24,7 @@ describe("parseGitHubRepoFromRemoteUrl", () => {
 
 describe("discoverLocalRepos", () => {
   test("discovers primary git repos and skips worktree .git files", () => {
-    const root = mkdtempSync(join(tmpdir(), "gh-listen-repos-"));
+    const root = mkdtempSync(join(tmpdir(), "t3code-pr-autopilot-repos-"));
     try {
       const repoA = join(root, "org", "repo-a");
       mkdirSync(join(repoA, ".git"), { recursive: true });

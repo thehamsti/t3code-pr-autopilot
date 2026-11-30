@@ -69,6 +69,6 @@
   "sessionCleanupMode": "archive",
   "cleanupWaitSeconds": 45,
   "deleteLocalWorktreeBranch": true,
-  "stateDbPath": "~/.local/state/gh-listen-and-act/state.db",
+  "stateDbPath": "~/.local/state/t3code-pr-autopilot/state.db",
   "dryRun": false
 }

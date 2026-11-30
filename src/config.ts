@@ -101,7 +101,7 @@ export function getDefaultConfig(): AppConfig {
     sessionCleanupMode: "archive",
     cleanupWaitSeconds: 45,
     deleteLocalWorktreeBranch: true,
-    stateDbPath: join(stateHome, "gh-listen-and-act", "state.db"),
+    stateDbPath: join(stateHome, "t3code-pr-autopilot", "state.db"),
     dryRun: false,
     adminToken: "",
   };
@@ -139,10 +139,10 @@ export function loadConfig(opts: LoadConfigOptions = {}): AppConfig {
 
   const candidatePaths = [
     opts.configPath,
-    process.env.GH_LISTEN_CONFIG,
+    process.env.T3CODE_PR_AUTOPILOT_CONFIG,
     resolve(process.cwd(), "config.local.json"),
     resolve(process.cwd(), "config.json"),
-    join(homedir(), ".config", "gh-listen-and-act", "config.json"),
+    join(homedir(), ".config", "t3code-pr-autopilot", "config.json"),
   ].filter((p): p is string => Boolean(p));
 
   let loadedFrom: string | undefined;
