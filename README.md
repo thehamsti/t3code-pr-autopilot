@@ -2,6 +2,11 @@
 
 # t3code-pr-autopilot
 
+[![CI](https://github.com/thehamsti/t3code-pr-autopilot/actions/workflows/ci.yml/badge.svg)](https://github.com/thehamsti/t3code-pr-autopilot/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/thehamsti/t3code-pr-autopilot)](https://github.com/thehamsti/t3code-pr-autopilot/releases)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/thehamsti/t3code-pr-autopilot/badge)](https://scorecard.dev/viewer/?uri=github.com/thehamsti/t3code-pr-autopilot)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Autopilot for your pull requests in [T3 Code](https://t3.codes): it watches every open PR you authored and dispatches T3 Code agent sessions (Claude Code, Codex, Gemini, or any provider you have in T3) to deal with what blocks them:
 
 - **Review feedback or failing CI** → a *full stop* session fixes every comment and check and leaves the PR ready, without merging.
@@ -185,6 +190,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the pull request and release process.
 ## Security
 
 See [SECURITY.md](SECURITY.md) to report a vulnerability privately.
+
+Every push and PR is scanned by GitHub CodeQL (JavaScript/TypeScript and GitHub Actions), and [OpenSSF Scorecard](https://scorecard.dev) grades the repository's security practices weekly; findings land in the repository's Security tab. Dependabot keeps dependencies and pinned actions current, and secret scanning with push protection is on.
 
 ## License
 
