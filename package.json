@@ -14,6 +14,7 @@
   },
   "devDependencies": {
     "@types/bun": "latest",
+    "fast-check": "^4.11.0",
     "typescript": "^5.9.0"
   },
   "description": "Watch your GitHub PRs and dispatch T3 Code agents to fix review feedback, failing CI and merge queue failures, balanced across machines.",

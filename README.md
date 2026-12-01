@@ -191,7 +191,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the pull request and release process.
 
 See [SECURITY.md](SECURITY.md) to report a vulnerability privately.
 
-Every push and PR is scanned by GitHub CodeQL (JavaScript/TypeScript and GitHub Actions), and [OpenSSF Scorecard](https://scorecard.dev) grades the repository's security practices weekly; findings land in the repository's Security tab. Dependabot keeps dependencies and pinned actions current, and secret scanning with push protection is on.
+Every push and PR is scanned by GitHub CodeQL (JavaScript/TypeScript and GitHub Actions), property-based fuzz tests run in CI, and [OpenSSF Scorecard](https://scorecard.dev) grades the repository's security practices weekly; findings land in the repository's Security tab. Releases are immutable and published with SHA-256 checksums and SLSA build provenance attestations. Dependabot keeps dependencies and pinned actions current, and secret scanning with push protection is on.
 
 ## License
 
