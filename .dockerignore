@@ -1,0 +1,11 @@
+.git
+.github
+node_modules
+test
+assets
+config.local.json
+config.json
+*.db
+*.db-shm
+*.db-wal
+*.log
