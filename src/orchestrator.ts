@@ -60,7 +60,7 @@ type DispatchOutcome =
   | { kind: "dispatched"; environment: string; addsBusy: boolean }
   | { kind: "deferred"; delayMs: number; reason: string }
   | { kind: "no-capacity" }
-  | { kind: "dropped"; reason: string };
+  | { kind: "dropped"; reason: string; droppedDedupeKeys?: string[] };
 
 export function isHostOverloaded(
   health: HostHealth,
@@ -417,7 +417,11 @@ export class Orchestrator {
       );
 
       if (outcome.kind === "dispatched") {
-        this.state.deleteJob(job.prKey);
+        if (job.kind === "triggers") {
+          this.state.removeJobTriggers(job.prKey, new Set(job.triggers.map((t) => t.dedupeKey)));
+        } else {
+          this.state.deleteJob(job.prKey);
+        }
         dispatched++;
         if (outcome.addsBusy) {
           const snap = snapshots.find((s) => s.name === outcome.environment);
@@ -432,7 +436,11 @@ export class Orchestrator {
         );
       } else if (outcome.kind === "dropped") {
         log.info("Dropped queued PR job", { prKey: job.prKey, reason: outcome.reason });
-        this.state.deleteJob(job.prKey);
+        if (outcome.droppedDedupeKeys) {
+          this.state.removeJobTriggers(job.prKey, new Set(outcome.droppedDedupeKeys));
+        } else {
+          this.state.deleteJob(job.prKey);
+        }
       }
     }
 
@@ -474,27 +482,52 @@ export class Orchestrator {
     const { headRefName, baseRefName, headSha, title: prTitle, url: prUrl } = livePr;
     const pr = { headRefName, baseRefName, headSha, prTitle, prUrl };
 
-    const existing = this.state.getActiveSession(job.prKey);
+    let activeJob = job;
+    if (job.kind === "triggers") {
+      const liveIsClean =
+        livePr.mergeable === "MERGEABLE" && livePr.mergeStateStatus !== "DIRTY";
+      const activeTriggers = job.triggers.filter((t) => {
+        if (t.kind !== "merge_conflict") return true;
+        if (liveIsClean) return false;
+        if (t.headSha && livePr.headSha && t.headSha !== livePr.headSha) return false;
+        if (t.baseRefName && livePr.baseRefName && t.baseRefName !== livePr.baseRefName) {
+          return false;
+        }
+        return true;
+      });
+      if (activeTriggers.length === 0) {
+        return {
+          kind: "dropped",
+          reason: "merge conflict already resolved",
+          droppedDedupeKeys: job.triggers.map((t) => t.dedupeKey),
+        };
+      }
+      if (activeTriggers.length !== job.triggers.length) {
+        activeJob = { ...job, triggers: activeTriggers };
+      }
+    }
+
+    const existing = this.state.getActiveSession(activeJob.prKey);
     if (existing) {
-      const outcome = await this.followUpExisting(job, existing, pr, snapshots);
+      const outcome = await this.followUpExisting(activeJob, existing, pr, snapshots);
       if (outcome) return outcome;
     }
 
-    if (job.kind === "resume") return { kind: "dropped", reason: "no live session left to resume" };
+    if (activeJob.kind === "resume") return { kind: "dropped", reason: "no live session left to resume" };
 
     const candidates: Array<{ env: ExecutionEnvironment; snap: EnvironmentSnapshot; projectPath: string }> = [];
     for (const snap of snapshots) {
       const env = this.environmentsByName.get(snap.name);
       if (!env || !snap.health.reachable) continue;
-      const projectPath = await env.resolveRepoPath(job.repo);
+      const projectPath = await env.resolveRepoPath(activeJob.repo);
       if (projectPath) candidates.push({ env, snap, projectPath });
     }
     if (candidates.length === 0) {
-      return { kind: "deferred", delayMs: NO_CLONE_RECHECK_MS, reason: `no clone of ${job.repo} on any reachable environment` };
+      return { kind: "deferred", delayMs: NO_CLONE_RECHECK_MS, reason: `no clone of ${activeJob.repo} on any reachable environment` };
     }
 
     if (!this.config.dryRun) {
-      const adopted = await this.findForeignSession(job, candidates);
+      const adopted = await this.findForeignSession(activeJob, candidates);
       if (adopted === "blocking") {
         return {
           kind: "deferred",
@@ -504,7 +537,7 @@ export class Orchestrator {
       }
       if (adopted) {
         this.state.upsertSession(adopted);
-        const outcome = await this.followUpExisting(job, adopted, pr, snapshots);
+        const outcome = await this.followUpExisting(activeJob, adopted, pr, snapshots);
         if (outcome) return outcome;
       }
     }
@@ -518,7 +551,7 @@ export class Orchestrator {
       )[0];
     if (!target) return { kind: "no-capacity" };
 
-    return this.startNewSession(job, target.env, target.projectPath, pr);
+    return this.startNewSession(activeJob, target.env, target.projectPath, pr);
   }
 
   private async findForeignSession(

@@ -506,4 +506,229 @@ describe("Orchestrator", () => {
     expect(isSafeWorktreeToRemove("/home/u/.t3/worktrees/repo/x", "/home/u/repo", "/home/u/.t3")).toBe(true);
     expect(isSafeWorktreeToRemove("/tmp/other", "/home/u/repo", "/home/u/.t3")).toBe(false);
   });
+
+  test("dispatches full-stop for merge conflicts, dedupes on same headSha, and follows up on a new conflicting headSha", async () => {
+    const state = new StateStore(":memory:");
+    const env = makeEnv("alpha");
+    const prSnapshot: PrSnapshot = {
+      repo: REPO,
+      number: 512,
+      title: "PR with conflicts",
+      url: `https://github.com/${REPO}/pull/512`,
+      state: "OPEN",
+      isDraft: false,
+      merged: false,
+      mergeable: "CONFLICTING",
+      mergeStateStatus: "DIRTY",
+      headRefName: "branch-512",
+      headSha: "sha-512-a",
+      headCommitCommittedAt: "2026-11-30T10:00:00Z",
+      baseRefName: "main",
+      author: "octocat",
+      failingChecks: [],
+      unresolvedThreads: [],
+      reviews: [],
+      issueComments: [],
+      mergeQueueEntry: null,
+      mergeQueueTimeline: [],
+    };
+    const live = new Map<number, PrBasicInfo>([
+      [512, livePr(512, { headSha: "sha-512-a" })],
+    ]);
+    const orchestrator = new Orchestrator(
+      makeConfig({ prCooldownSeconds: 0 }),
+      state,
+      makeGithub([prSnapshot], live),
+      [env],
+    );
+
+    const poll1 = await orchestrator.runPollCycle();
+    expect(poll1.triggersFound).toBe(1);
+    expect(poll1.sessionsDispatched).toBe(1);
+    expect(env.started).toHaveLength(1);
+    expect(env.started[0]!.message).toContain("merge_conflict");
+    expect(env.started[0]!.message).toContain("origin/main");
+
+    const poll2 = await orchestrator.runPollCycle();
+    expect(poll2.triggersFound).toBe(0);
+    expect(env.sent).toHaveLength(0);
+
+    const threadId = state.getActiveSession(`${REPO}#512`)!.threadId;
+    env.threadStatus.set(threadId, "completed");
+    prSnapshot.headSha = "sha-512-b";
+    live.set(512, livePr(512, { headSha: "sha-512-b" }));
+
+    const poll3 = await orchestrator.runPollCycle();
+    expect(poll3.triggersFound).toBe(1);
+    expect(poll3.sessionsDispatched).toBe(1);
+    expect(env.sent).toHaveLength(1);
+    expect(env.sent[0]!.message).toContain("resolve the merge conflicts");
+
+    orchestrator.stop();
+    state.close();
+  });
+
+  test("drops stale merge_conflict triggers at dispatch while preserving other triggers in the job", async () => {
+    const state = new StateStore(":memory:");
+    const env = makeEnv("alpha");
+    const live = new Map<number, PrBasicInfo>([
+      [601, livePr(601, { headSha: "sha-601", baseRefName: "main", mergeable: "MERGEABLE", mergeStateStatus: "CLEAN" })],
+      [602, livePr(602, { headSha: "sha-602-new", baseRefName: "main", mergeable: "UNKNOWN", mergeStateStatus: "UNKNOWN" })],
+    ]);
+    const orchestrator = new Orchestrator(makeConfig(), state, makeGithub([], live), [env]);
+
+    queue(orchestrator, {
+      ...trigger(601),
+      dedupeKey: "merge-conflict:sha-601:main",
+      kind: "merge_conflict",
+      headSha: "sha-601",
+      baseRefName: "main",
+      summary: "Merge conflicts with main on sha-601",
+    });
+
+    queue(orchestrator, {
+      ...trigger(602),
+      dedupeKey: "merge-conflict:sha-602-old:main",
+      kind: "merge_conflict",
+      headSha: "sha-602-old",
+      baseRefName: "main",
+      summary: "Merge conflicts with main on sha-602",
+    });
+    queue(orchestrator, trigger(602));
+
+    const tick = await orchestrator.runSchedulerTick();
+    expect(tick.dispatched).toBe(1);
+    expect(state.listJobs()).toHaveLength(0);
+    expect(env.started).toHaveLength(1);
+    expect(env.started[0]!.worktreeBranch).toBe("branch-602");
+    expect(env.started[0]!.message).not.toContain("merge_conflict");
+    expect(env.started[0]!.message).toContain("ci_failure");
+
+    orchestrator.stop();
+    state.close();
+  });
+
+  test("retains triggers added during live lookup when dropping a stale merge_conflict trigger", async () => {
+    const state = new StateStore(":memory:");
+    const env = makeEnv("alpha");
+    let injected = false;
+    const github: GitHubClient = {
+      async resolveCurrentUser() {
+        return "octocat";
+      },
+      async fetchOpenPullRequests() {
+        return [];
+      },
+      async fetchPullRequest(_repo, number) {
+        if (!injected) {
+          injected = true;
+          queue(orchestrator, {
+            ...trigger(number),
+            dedupeKey: "merge-conflict:sha-603-new:main",
+            kind: "merge_conflict",
+            headSha: "sha-603-new",
+            baseRefName: "main",
+            summary: "Merge conflicts with main on sha-603-new",
+          });
+        }
+        return livePr(number, {
+          headSha: "sha-603-new",
+          baseRefName: "main",
+          mergeable: "CONFLICTING",
+          mergeStateStatus: "DIRTY",
+        });
+      },
+      async findOpenPrsByCommit() {
+        return [];
+      },
+    };
+    const orchestrator = new Orchestrator(makeConfig(), state, github, [env]);
+
+    queue(orchestrator, {
+      ...trigger(603),
+      dedupeKey: "merge-conflict:sha-603-old:main",
+      kind: "merge_conflict",
+      headSha: "sha-603-old",
+      baseRefName: "main",
+      summary: "Merge conflicts with main on sha-603-old",
+    });
+
+    await orchestrator.runSchedulerTick();
+    expect(state.getJob(`${REPO}#603`)?.triggers.map((t) => t.dedupeKey)).toEqual([
+      "merge-conflict:sha-603-new:main",
+    ]);
+
+    await orchestrator.runSchedulerTick();
+    expect(env.started).toHaveLength(1);
+    expect(env.started[0]!.message).toContain("sha-603-new");
+    expect(state.listJobs()).toHaveLength(0);
+
+    orchestrator.stop();
+    state.close();
+  });
+
+  test("retains concurrently queued triggers when dispatching a mixed job with a stale merge_conflict", async () => {
+    const state = new StateStore(":memory:");
+    const env = makeEnv("alpha");
+    let injected = false;
+    const github: GitHubClient = {
+      async resolveCurrentUser() {
+        return "octocat";
+      },
+      async fetchOpenPullRequests() {
+        return [];
+      },
+      async fetchPullRequest(_repo, number) {
+        if (!injected) {
+          injected = true;
+          queue(orchestrator, {
+            ...trigger(number),
+            dedupeKey: "merge-conflict:sha-604-new:main",
+            kind: "merge_conflict",
+            headSha: "sha-604-new",
+            baseRefName: "main",
+            summary: "Merge conflicts with main on sha-604-new",
+          });
+        }
+        return livePr(number, {
+          headSha: "sha-604-new",
+          baseRefName: "main",
+          mergeable: "CONFLICTING",
+          mergeStateStatus: "DIRTY",
+        });
+      },
+      async findOpenPrsByCommit() {
+        return [];
+      },
+    };
+    const orchestrator = new Orchestrator(makeConfig({ prCooldownSeconds: 0 }), state, github, [env]);
+
+    queue(orchestrator, {
+      ...trigger(604),
+      dedupeKey: "merge-conflict:sha-604-old:main",
+      kind: "merge_conflict",
+      headSha: "sha-604-old",
+      baseRefName: "main",
+      summary: "Merge conflicts with main on sha-604-old",
+    });
+    queue(orchestrator, trigger(604));
+
+    await orchestrator.runSchedulerTick();
+    expect(env.started).toHaveLength(1);
+    expect(env.started[0]!.message).toContain("ci_failure");
+    expect(env.started[0]!.message).not.toContain("sha-604-old");
+    expect(state.getJob(`${REPO}#604`)?.triggers.map((t) => t.dedupeKey)).toEqual([
+      "merge-conflict:sha-604-new:main",
+    ]);
+
+    const threadId = state.getActiveSession(`${REPO}#604`)!.threadId;
+    env.threadStatus.set(threadId, "completed");
+    await orchestrator.runSchedulerTick();
+    expect(env.sent).toHaveLength(1);
+    expect(env.sent[0]!.message).toContain("sha-604-new");
+    expect(state.listJobs()).toHaveLength(0);
+
+    orchestrator.stop();
+    state.close();
+  });
 });

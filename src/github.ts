@@ -3,6 +3,8 @@ import { log } from "./logger.ts";
 import type {
   CheckFailureInfo,
   MergeQueueTimelineEvent,
+  MergeStateStatus,
+  MergeableState,
   PrReviewInfo,
   PrSnapshot,
   ReviewCommentInfo,
@@ -17,6 +19,29 @@ const FAILURE_CONCLUSIONS = new Set([
 
 const FAILURE_STATES = new Set(["FAILURE", "ERROR"]);
 
+const MERGEABLE_STATES: ReadonlySet<MergeableState> = new Set([
+  "MERGEABLE",
+  "CONFLICTING",
+  "UNKNOWN",
+]);
+
+const MERGE_STATE_STATUSES: ReadonlySet<MergeStateStatus> = new Set([
+  "BEHIND",
+  "BLOCKED",
+  "CLEAN",
+  "DIRTY",
+  "DRAFT",
+  "HAS_HOOKS",
+  "UNKNOWN",
+  "UNSTABLE",
+]);
+
+function normalizeEnum<T extends string>(value: unknown, allowed: ReadonlySet<T>): T | null {
+  if (typeof value !== "string") return null;
+  const upper = value.trim().toUpperCase() as T;
+  return allowed.has(upper) ? upper : null;
+}
+
 export interface PrBasicInfo {
   repo: string;
   number: number;
@@ -25,6 +50,8 @@ export interface PrBasicInfo {
   state: "OPEN" | "CLOSED" | "MERGED";
   isDraft: boolean;
   merged: boolean;
+  mergeable?: MergeableState | null;
+  mergeStateStatus?: MergeStateStatus | null;
   headRefName: string;
   headSha: string;
   baseRefName: string;
@@ -47,12 +74,15 @@ query OpenAuthorPRs($q: String!, $cursor: String) {
     }
     nodes {
       ... on PullRequest {
+        id
         number
         title
         url
         state
         isDraft
         merged
+        mergeable
+        mergeStateStatus
         headRefName
         headRefOid
         baseRefName
@@ -183,6 +213,8 @@ query SinglePR($owner: String!, $name: String!, $number: Int!) {
       state
       isDraft
       merged
+      mergeable
+      mergeStateStatus
       headRefName
       headRefOid
       baseRefName
@@ -192,6 +224,38 @@ query SinglePR($owner: String!, $name: String!, $number: Int!) {
   }
 }
 `;
+
+const RESOLVE_MERGEABILITY_GRAPHQL = `
+query ResolveMergeability($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    ... on PullRequest {
+      id
+      headRefOid
+      baseRefName
+      mergeable
+      mergeStateStatus
+    }
+  }
+}
+`;
+
+export function applyResolvedMergeability(
+  unknownById: Map<string, PrSnapshot>,
+  nodes: ReadonlyArray<Record<string, any> | null | undefined>,
+): void {
+  for (const node of nodes) {
+    if (!node?.id) continue;
+    const snapshot = unknownById.get(String(node.id));
+    if (!snapshot) continue;
+    if (node.headRefOid !== snapshot.headSha || node.baseRefName !== snapshot.baseRefName) {
+      continue;
+    }
+    const mergeable = normalizeEnum(node.mergeable, MERGEABLE_STATES);
+    const mergeStateStatus = normalizeEnum(node.mergeStateStatus, MERGE_STATE_STATUSES);
+    if (mergeable) snapshot.mergeable = mergeable;
+    if (mergeStateStatus) snapshot.mergeStateStatus = mergeStateStatus;
+  }
+}
 
 function extractFailingChecks(rollup: any): CheckFailureInfo[] {
   const nodes: any[] = rollup?.contexts?.nodes ?? [];
@@ -321,6 +385,8 @@ export function parseGraphqlPrNode(node: any): PrSnapshot | null {
     state: (node.state as PrSnapshot["state"]) ?? "OPEN",
     isDraft: Boolean(node.isDraft),
     merged: Boolean(node.merged),
+    mergeable: normalizeEnum(node.mergeable, MERGEABLE_STATES),
+    mergeStateStatus: normalizeEnum(node.mergeStateStatus, MERGE_STATE_STATUSES),
     headRefName: String(node.headRefName ?? ""),
     headSha: String(node.headRefOid ?? headCommitNode?.oid ?? ""),
     headCommitCommittedAt: headCommitNode?.committedDate ?? null,
@@ -352,6 +418,7 @@ export class GhCliGitHubClient implements GitHubClient {
     opts: { maxOpenPrs?: number; includeRepos?: string[] } = {},
   ): Promise<PrSnapshot[]> {
     const results: PrSnapshot[] = [];
+    const unknownMergeabilityById = new Map<string, PrSnapshot>();
     let cursor: string | null = null;
     const maxOpenPrs = opts.maxOpenPrs ?? 50;
     const repoQualifiers =
@@ -361,7 +428,7 @@ export class GhCliGitHubClient implements GitHubClient {
     const query = `is:pr is:open author:${author}${repoQualifiers} sort:updated-desc`;
     const maxPages = maxOpenPrs > 0 ? Math.ceil(maxOpenPrs / 10) : 25;
 
-    for (let page = 0; page < maxPages; page++) {
+    outer: for (let page = 0; page < maxPages; page++) {
       const args = [
         "api",
         "graphql",
@@ -385,9 +452,20 @@ export class GhCliGitHubClient implements GitHubClient {
       const search = parsed.data?.search;
       for (const node of search?.nodes ?? []) {
         const snapshot = parseGraphqlPrNode(node);
-        if (snapshot) results.push(snapshot);
+        if (snapshot) {
+          results.push(snapshot);
+          if (
+            typeof node.id === "string" &&
+            node.id &&
+            snapshot.state === "OPEN" &&
+            snapshot.mergeable === "UNKNOWN" &&
+            snapshot.mergeStateStatus !== "DIRTY"
+          ) {
+            unknownMergeabilityById.set(node.id, snapshot);
+          }
+        }
         if (maxOpenPrs > 0 && results.length >= maxOpenPrs) {
-          return results;
+          break outer;
         }
       }
 
@@ -397,7 +475,38 @@ export class GhCliGitHubClient implements GitHubClient {
       cursor = search.pageInfo.endCursor;
     }
 
+    await this.resolveUnknownMergeability(unknownMergeabilityById);
     return results;
+  }
+
+  private async resolveUnknownMergeability(
+    unknownById: Map<string, PrSnapshot>,
+  ): Promise<void> {
+    if (unknownById.size === 0) return;
+
+    // GitHub computes PR mergeability lazily after a push; a short follow-up fetch resolves most UNKNOWN states.
+    await Bun.sleep(2_000);
+
+    const ids = [...unknownById.keys()];
+    for (let i = 0; i < ids.length; i += 50) {
+      const batch = ids.slice(i, i + 50);
+      try {
+        const { stdout } = await execOrThrow(["gh", "api", "graphql", "--input", "-"], {
+          stdin: JSON.stringify({
+            query: RESOLVE_MERGEABILITY_GRAPHQL,
+            variables: { ids: batch },
+          }),
+          timeoutMs: 20_000,
+        });
+        const parsed = JSON.parse(stdout);
+        applyResolvedMergeability(unknownById, parsed.data?.nodes ?? []);
+      } catch (err) {
+        log.warn("Failed to resolve pending PR mergeability", {
+          count: batch.length,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
   }
 
   async fetchPullRequest(repo: string, prNumber: number): Promise<PrBasicInfo | null> {
@@ -432,6 +541,8 @@ export class GhCliGitHubClient implements GitHubClient {
         state: pr.state,
         isDraft: Boolean(pr.isDraft),
         merged: Boolean(pr.merged),
+        mergeable: normalizeEnum(pr.mergeable, MERGEABLE_STATES),
+        mergeStateStatus: normalizeEnum(pr.mergeStateStatus, MERGE_STATE_STATUSES),
         headRefName: String(pr.headRefName ?? ""),
         headSha: String(pr.headRefOid ?? ""),
         baseRefName: String(pr.baseRefName ?? ""),

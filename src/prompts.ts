@@ -1,10 +1,10 @@
 import type { ActionMode, PromptConfig, TriggerEvent } from "./types.ts";
 
 const DISPATCHER_RULE =
-  "Monitoring is done by the t3code-pr-autopilot dispatcher, which caps concurrent agent sessions per host. Do NOT call `watch_pull_request`, sleep, or poll CI. If you are already watching this PR, call `unwatch_pull_request`. After pushing, end your turn; you will get a follow-up message here when CI fails, review feedback arrives, the merge queue rejects the PR, or it merges.";
+  "Monitoring is done by the t3code-pr-autopilot dispatcher, which caps concurrent agent sessions per host. Do NOT call `watch_pull_request`, sleep, or poll CI. If you are already watching this PR, call `unwatch_pull_request`. After pushing, end your turn; you will get a follow-up message here when CI fails, merge conflicts arise, review feedback arrives, the merge queue rejects the PR, or it merges.";
 
 const FULL_STOP_GOAL =
-  "Fix all review comments, requested changes, and failing CI, verify/prove the fixes, and leave the PR ready to merge WITHOUT merging it.";
+  "Fix all review comments, requested changes, failing CI, and merge conflicts, verify/prove the fixes, and leave the PR ready to merge WITHOUT merging it.";
 const FULL_SEND_GOAL =
   "Fix everything blocking the PR and get it merged: re-enter the merge queue or merge according to the repo's rules once it is green.";
 
@@ -81,10 +81,11 @@ export function buildThreadTitle(ctx: {
 }
 
 export function buildInitialPrompt(ctx: PromptContext): string {
+  const hasMergeConflict = ctx.triggers.some((t) => t.kind === "merge_conflict");
   const header =
     ctx.mode === "full-send"
       ? `full send — PR #${ctx.prNumber} in ${ctx.repo} failed in the merge queue.`
-      : `full stop — fix all review feedback and failing CI on PR #${ctx.prNumber} in ${ctx.repo}.`;
+      : `full stop — fix all review feedback, failing CI, and merge conflicts on PR #${ctx.prNumber} in ${ctx.repo}.`;
   const steps =
     ctx.mode === "full-send"
       ? [
@@ -93,8 +94,10 @@ export function buildInitialPrompt(ctx: PromptContext): string {
           "Prove your fixes locally before pushing, push your changes, and re-enter the merge queue / merge according to repo rules.",
         ]
       : [
-          `Make sure your worktree has the latest \`origin/${ctx.headRefName}\` before editing.`,
-          "Inspect ALL unresolved review comments, PR reviews, and failing CI checks on this PR (not only the snippet above), address every real issue, reply/resolve appropriately, and push.",
+          hasMergeConflict
+            ? `First fetch \`origin\`, make sure your worktree has the latest \`origin/${ctx.headRefName}\`, and rebase onto (or merge) \`origin/${ctx.baseRefName}\` to resolve all merge conflicts.`
+            : `Make sure your worktree has the latest \`origin/${ctx.headRefName}\` before editing.`,
+          "Inspect ALL unresolved review comments, PR reviews, failing CI checks, and any merge conflicts on this PR (not only the snippet above), address every real issue, reply/resolve appropriately, and push.",
           "Do NOT merge the PR or add it to a merge queue.",
         ];
   const instructions = [
@@ -127,11 +130,15 @@ export function buildInitialPrompt(ctx: PromptContext): string {
 export function buildFollowUpPrompt(
   ctx: PromptContext & { escalatedToFullSend: boolean },
 ): string {
+  const hasMergeConflict = ctx.triggers.some((t) => t.kind === "merge_conflict");
   const header = ctx.escalatedToFullSend
     ? `ESCALATION to full send — PR #${ctx.prNumber} (${ctx.prUrl}) hit a merge queue failure. Switch from full stop to full send.`
     : ctx.mode === "full-send"
       ? `New merge queue / PR update on ${ctx.prUrl} (continue full send until merged):`
-      : `New feedback / CI failure detected on ${ctx.prUrl} (continue full stop — do not merge):`;
+      : `New feedback / CI failure / merge conflict detected on ${ctx.prUrl} (continue full stop — do not merge):`;
+  const actionLine = hasMergeConflict
+    ? `Fetch \`origin\`, update from \`origin/${ctx.headRefName}\` if needed, rebase onto (or merge) \`origin/${ctx.baseRefName}\` to resolve the merge conflicts, address any new feedback/CI failures, verify/prove your fixes, and push to \`origin ${ctx.headRefName}\` (use \`--force-with-lease\` if rebasing).`
+    : `Fetch the latest \`origin/${ctx.headRefName}\` if needed, address all new feedback/CI failures, verify/prove your fixes, and push to \`origin ${ctx.headRefName}\`.`;
 
   return finish(
     [
@@ -140,7 +147,7 @@ export function buildFollowUpPrompt(
       "## New Events",
       formatTriggerList(ctx.triggers),
       "",
-      `Fetch the latest \`origin/${ctx.headRefName}\` if needed, address all new feedback/CI failures, verify/prove your fixes, and push to \`origin ${ctx.headRefName}\`.`,
+      actionLine,
       goalLine(ctx.mode, ctx.prUrl, ctx.prompts),
       DISPATCHER_RULE,
     ],
@@ -157,7 +164,7 @@ export function buildResumePrompt(opts: {
   return finish(
     [
       `Resume work on PR #${opts.prNumber} (${opts.prUrl}). Your previous turn stopped (load balancing, an interrupt, or a failed run).`,
-      "Re-check the PR's current CI, reviews, and merge queue state, then carry on from where you left off.",
+      "Re-check the PR's current CI, merge conflicts, reviews, and merge queue state, then carry on from where you left off.",
       goalLine(opts.mode, opts.prUrl, opts.prompts),
       "Run heavy test suites one at a time; the host is shared with other agent sessions.",
       DISPATCHER_RULE,

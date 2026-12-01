@@ -408,6 +408,24 @@ export class StateStore {
     this.db.run("DELETE FROM pr_jobs WHERE pr_key = ?", [prKey]);
   }
 
+  removeJobTriggers(prKey: string, dedupeKeys: ReadonlySet<string>): void {
+    const existing = this.getJob(prKey);
+    if (!existing) return;
+    const remaining = existing.triggers.filter((t) => !dedupeKeys.has(t.dedupeKey));
+    if (remaining.length === 0) {
+      this.deleteJob(prKey);
+      return;
+    }
+    const mode: ActionMode = remaining.some((t) => t.mode === "full-send")
+      ? "full-send"
+      : "full-stop";
+    this.db.run("UPDATE pr_jobs SET mode = ?, triggers_json = ? WHERE pr_key = ?", [
+      mode,
+      JSON.stringify(remaining),
+      prKey,
+    ]);
+  }
+
   pruneOldRecords(maxAgeDays = 30): void {
     const cutoff = new Date(Date.now() - maxAgeDays * 86_400_000).toISOString();
     this.db.run("DELETE FROM webhook_deliveries WHERE received_at < ?", [cutoff]);

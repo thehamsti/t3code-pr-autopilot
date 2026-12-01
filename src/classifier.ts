@@ -16,6 +16,29 @@ const NON_FAILURE_MQ_REASONS = new Set([
   "pull_request_converted_to_draft",
 ]);
 
+const MERGE_CONFLICT_PR_ACTIONS = new Set([
+  "opened",
+  "reopened",
+  "synchronize",
+  "edited",
+  "ready_for_review",
+]);
+
+export function hasMergeConflict(pr: {
+  mergeable?: string | boolean | null;
+  mergeStateStatus?: string | null;
+}): boolean {
+  if (typeof pr.mergeable === "boolean") {
+    if (pr.mergeable === false) return true;
+  } else if (
+    typeof pr.mergeable === "string" &&
+    pr.mergeable.trim().toUpperCase() === "CONFLICTING"
+  ) {
+    return true;
+  }
+  return String(pr.mergeStateStatus ?? "").trim().toUpperCase() === "DIRTY";
+}
+
 export function isFailureConclusion(conclusion: string | null | undefined): boolean {
   if (!conclusion) return false;
   return FAILURE_CONCLUSIONS.has(conclusion.trim().toLowerCase());
@@ -217,6 +240,27 @@ export function classifySnapshot(pr: PrSnapshot, config: AppConfig): TriggerEven
     });
   }
 
+  if (hasMergeConflict(pr)) {
+    const shortSha = pr.headSha ? pr.headSha.slice(0, 7) : `#${pr.number}`;
+    triggers.push({
+      dedupeKey: `merge-conflict:${pr.headSha}:${pr.baseRefName}`,
+      kind: "merge_conflict",
+      mode: "full-stop",
+      repo: pr.repo,
+      prNumber: pr.number,
+      prUrl: pr.url,
+      prTitle: pr.title,
+      headRefName: pr.headRefName,
+      headSha: pr.headSha,
+      baseRefName: pr.baseRefName,
+      source: "poll",
+      summary: `Merge conflicts with ${pr.baseRefName} on ${shortSha}`,
+      details: `PR #${pr.number} (${pr.headRefName} -> ${pr.baseRefName}) has merge conflicts (mergeable=${pr.mergeable ?? "UNKNOWN"}, mergeStateStatus=${pr.mergeStateStatus ?? "UNKNOWN"}). Rebase onto or merge origin/${pr.baseRefName} to resolve.`,
+      url: pr.url,
+      occurredAt: new Date().toISOString(),
+    });
+  }
+
   // 4. Unresolved non-outdated review threads where last comment is from someone else
   for (const thread of pr.unresolvedThreads) {
     if (thread.isOutdated) continue;
@@ -339,6 +383,7 @@ export async function classifyWebhookEvent(
   payload: Record<string, any>,
   config: AppConfig,
   github: Pick<GitHubClient, "fetchPullRequest" | "findOpenPrsByCommit">,
+  opts: { mergeabilityRetryDelayMs?: number } = {},
 ): Promise<WebhookClassificationResult> {
   const triggers: TriggerEvent[] = [];
   const closedPrs: PrClosedEvent[] = [];
@@ -389,6 +434,70 @@ export async function classifyWebhookEvent(
           details: `GitHub dequeued PR #${pr.number} from the merge queue. Reason: ${reason || "unknown"}`,
           url: pr.html_url,
           occurredAt: now,
+        });
+      }
+      return { triggers, closedPrs };
+    }
+
+    if (
+      MERGE_CONFLICT_PR_ACTIONS.has(String(payload.action ?? "")) &&
+      pr.state === "open" &&
+      !(pr.draft && !config.includeDrafts)
+    ) {
+      const payloadMergeableState =
+        typeof pr.mergeable_state === "string" ? pr.mergeable_state.trim().toLowerCase() : "";
+      const hasDefinitivePayloadMergeability =
+        typeof pr.mergeable === "boolean" ||
+        (payloadMergeableState.length > 0 && payloadMergeableState !== "unknown");
+
+      let mergeable: string | boolean | null | undefined = pr.mergeable;
+      let mergeStateStatus: string | null | undefined = pr.mergeable_state;
+      let headRefName = pr.head?.ref as string | undefined;
+      let headSha = pr.head?.sha as string | undefined;
+      let baseRefName = pr.base?.ref as string | undefined;
+      let prUrl = pr.html_url as string;
+      let prTitle = pr.title as string | undefined;
+
+      if (!hasDefinitivePayloadMergeability) {
+        let livePr = await github.fetchPullRequest(repo, pr.number);
+        if (!livePr || livePr.state !== "OPEN" || (livePr.isDraft && !config.includeDrafts)) {
+          return { triggers, closedPrs };
+        }
+        if (livePr.mergeable === "UNKNOWN" && livePr.mergeStateStatus !== "DIRTY") {
+          const retryDelayMs = opts.mergeabilityRetryDelayMs ?? 2_000;
+          if (retryDelayMs > 0) await Bun.sleep(retryDelayMs);
+          livePr = await github.fetchPullRequest(repo, pr.number);
+          if (!livePr || livePr.state !== "OPEN" || (livePr.isDraft && !config.includeDrafts)) {
+            return { triggers, closedPrs };
+          }
+        }
+        mergeable = livePr.mergeable;
+        mergeStateStatus = livePr.mergeStateStatus;
+        headRefName = livePr.headRefName;
+        headSha = livePr.headSha;
+        baseRefName = livePr.baseRefName;
+        prUrl = livePr.url;
+        prTitle = livePr.title;
+      }
+
+      if (hasMergeConflict({ mergeable, mergeStateStatus })) {
+        const shortSha = headSha ? headSha.slice(0, 7) : `#${pr.number}`;
+        triggers.push({
+          dedupeKey: `merge-conflict:${headSha ?? pr.number}:${baseRefName ?? ""}`,
+          kind: "merge_conflict",
+          mode: "full-stop",
+          repo,
+          prNumber: pr.number,
+          prUrl,
+          prTitle,
+          headRefName,
+          headSha,
+          baseRefName,
+          source: "webhook",
+          summary: `Merge conflicts with ${baseRefName ?? "base"} on ${shortSha}`,
+          details: `PR #${pr.number} (${headRefName ?? "head"} -> ${baseRefName ?? "base"}) has merge conflicts (mergeable=${String(mergeable ?? "UNKNOWN")}, mergeStateStatus=${String(mergeStateStatus ?? "UNKNOWN")}). Rebase onto or merge origin/${baseRefName ?? "base"} to resolve.`,
+          url: prUrl,
+          occurredAt: pr.updated_at ?? now,
         });
       }
     }

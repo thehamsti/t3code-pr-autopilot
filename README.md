@@ -8,7 +8,7 @@
 
 Autopilot for your pull requests in [T3 Code](https://t3.codes): it watches every open PR you authored and dispatches T3 Code agent sessions (Claude Code, Codex, Gemini, or any provider you have in T3) to deal with what blocks them:
 
-- **Review feedback or failing CI** → a *full stop* session fixes every comment and check and leaves the PR ready, without merging.
+- **Review feedback, failing CI, or merge conflicts** → a *full stop* session fixes every comment, check, and conflict and leaves the PR ready, without merging.
 - **Merge queue failure** → a *full send* session fixes it and gets the PR merged.
 - **PR merged** → the session is archived and its git worktree and branch are removed.
 

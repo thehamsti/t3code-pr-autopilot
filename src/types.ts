@@ -5,7 +5,20 @@ export type TriggerKind =
   | "pr_review"
   | "issue_comment"
   | "ci_failure"
-  | "merge_queue_failure";
+  | "merge_queue_failure"
+  | "merge_conflict";
+
+export type MergeableState = "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
+
+export type MergeStateStatus =
+  | "BEHIND"
+  | "BLOCKED"
+  | "CLEAN"
+  | "DIRTY"
+  | "DRAFT"
+  | "HAS_HOOKS"
+  | "UNKNOWN"
+  | "UNSTABLE";
 
 export type ModelSelectionStrategy = "round-robin" | "random" | "ordered";
 
@@ -139,6 +152,8 @@ export interface PrSnapshot {
   state: "OPEN" | "CLOSED" | "MERGED";
   isDraft: boolean;
   merged: boolean;
+  mergeable?: MergeableState | null;
+  mergeStateStatus?: MergeStateStatus | null;
   headRefName: string;
   headSha: string;
   headCommitCommittedAt?: string | null;

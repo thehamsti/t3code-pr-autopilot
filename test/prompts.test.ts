@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { buildCleanupPrompt, buildInitialPrompt, buildThreadTitle } from "../src/prompts.ts";
+import {
+  buildCleanupPrompt,
+  buildFollowUpPrompt,
+  buildInitialPrompt,
+  buildThreadTitle,
+} from "../src/prompts.ts";
 import type { PromptConfig, TriggerEvent } from "../src/types.ts";
 
 const plainPrompts: PromptConfig = { fullStopSkill: null, fullSendSkill: null, extraInstructions: "" };
@@ -93,5 +98,45 @@ describe("prompts", () => {
     });
     expect(cleanup).toContain("unwatch_pull_request");
     expect(cleanup).toContain(`"action": "archive"`);
+  });
+
+  test("instructs resolving merge conflicts against baseRefName in initial and follow-up prompts", () => {
+    const conflictTrigger: TriggerEvent = {
+      ...sampleTrigger,
+      dedupeKey: "merge-conflict:deadbeef:main",
+      kind: "merge_conflict",
+      summary: "Merge conflicts with main on deadbee",
+      details: "PR #796 (fix/flakes -> main) has merge conflicts.",
+    };
+
+    const initial = buildInitialPrompt({
+      repo: "acme/widgets",
+      prNumber: 796,
+      prUrl: "https://github.com/acme/widgets/pull/796",
+      headRefName: "fix/flakes",
+      baseRefName: "main",
+      headSha: "deadbeef",
+      mode: "full-stop",
+      triggers: [conflictTrigger],
+      prompts: plainPrompts,
+    });
+    expect(initial).toContain("origin/main");
+    expect(initial).toContain("merge conflicts");
+    expect(initial).toContain("WITHOUT merging");
+
+    const followUp = buildFollowUpPrompt({
+      repo: "acme/widgets",
+      prNumber: 796,
+      prUrl: "https://github.com/acme/widgets/pull/796",
+      headRefName: "fix/flakes",
+      baseRefName: "main",
+      headSha: "deadbeef",
+      mode: "full-stop",
+      triggers: [conflictTrigger],
+      prompts: plainPrompts,
+      escalatedToFullSend: false,
+    });
+    expect(followUp).toContain("origin/main");
+    expect(followUp).toContain("resolve the merge conflicts");
   });
 });

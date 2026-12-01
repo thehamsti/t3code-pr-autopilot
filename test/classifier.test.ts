@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   classifySnapshot,
   classifyWebhookEvent,
+  hasMergeConflict,
   parseMergeQueuePrNumber,
 } from "../src/classifier.ts";
 import { getDefaultConfig } from "../src/config.ts";
@@ -246,6 +247,41 @@ describe("classifySnapshot", () => {
     expect(classifySnapshot(pr, makeConfig({ includeDrafts: false }))).toEqual([]);
     expect(classifySnapshot(pr, makeConfig({ includeDrafts: true })).length).toBe(1);
   });
+
+  test("triggers full-stop on merge conflicts (CONFLICTING or DIRTY)", () => {
+    const conflicting = makeSnapshot({
+      mergeable: "CONFLICTING",
+      mergeStateStatus: "DIRTY",
+    });
+    const triggers = classifySnapshot(conflicting, makeConfig());
+    expect(triggers).toHaveLength(1);
+    expect(triggers[0]!.kind).toBe("merge_conflict");
+    expect(triggers[0]!.mode).toBe("full-stop");
+    expect(triggers[0]!.dedupeKey).toBe("merge-conflict:abc1234567890:main");
+
+    const dirtyOnly = makeSnapshot({
+      mergeable: "UNKNOWN",
+      mergeStateStatus: "DIRTY",
+    });
+    expect(classifySnapshot(dirtyOnly, makeConfig()).map((t) => t.kind)).toEqual([
+      "merge_conflict",
+    ]);
+  });
+
+  test("does not trigger merge_conflict for UNKNOWN, BEHIND, BLOCKED, UNSTABLE, or CLEAN states", () => {
+    for (const state of [
+      { mergeable: "UNKNOWN", mergeStateStatus: "UNKNOWN" },
+      { mergeable: "MERGEABLE", mergeStateStatus: "BEHIND" },
+      { mergeable: "MERGEABLE", mergeStateStatus: "BLOCKED" },
+      { mergeable: "MERGEABLE", mergeStateStatus: "UNSTABLE" },
+      { mergeable: "MERGEABLE", mergeStateStatus: "CLEAN" },
+    ] as const) {
+      expect(classifySnapshot(makeSnapshot(state), makeConfig())).toEqual([]);
+    }
+    expect(hasMergeConflict({ mergeable: false, mergeStateStatus: "dirty" })).toBe(true);
+    expect(hasMergeConflict({ mergeable: null, mergeStateStatus: "unknown" })).toBe(false);
+    expect(hasMergeConflict({ mergeable: true, mergeStateStatus: "behind" })).toBe(false);
+  });
 });
 
 describe("classifyWebhookEvent", () => {
@@ -414,5 +450,174 @@ describe("classifyWebhookEvent", () => {
     expect(res.triggers.length).toBe(1);
     expect(res.triggers[0]!.kind).toBe("merge_queue_failure");
     expect(res.triggers[0]!.mode).toBe("full-send");
+  });
+
+  test("handles pull_request merge conflict on synchronize/ready_for_review -> full-stop with matching poll dedupeKey", async () => {
+    const res = await classifyWebhookEvent(
+      "pull_request",
+      {
+        action: "synchronize",
+        repository: { full_name: "acme/widgets" },
+        pull_request: {
+          number: 796,
+          state: "open",
+          draft: false,
+          title: "Fix",
+          html_url: "https://github.com/acme/widgets/pull/796",
+          user: { login: "octocat" },
+          head: { ref: "fix/mq", sha: "abc1234567890" },
+          base: { ref: "main" },
+          mergeable: false,
+          mergeable_state: "dirty",
+          updated_at: "2026-11-30T12:00:00Z",
+        },
+      },
+      makeConfig(),
+      fakeGithub(),
+    );
+
+    expect(res.triggers).toHaveLength(1);
+    expect(res.triggers[0]!.kind).toBe("merge_conflict");
+    expect(res.triggers[0]!.mode).toBe("full-stop");
+    expect(res.triggers[0]!.dedupeKey).toBe("merge-conflict:abc1234567890:main");
+
+    const pending = await classifyWebhookEvent(
+      "pull_request",
+      {
+        action: "synchronize",
+        repository: { full_name: "acme/widgets" },
+        pull_request: {
+          number: 796,
+          state: "open",
+          draft: false,
+          html_url: "https://github.com/acme/widgets/pull/796",
+          user: { login: "octocat" },
+          head: { ref: "fix/mq", sha: "abc1234567890" },
+          base: { ref: "main" },
+          mergeable: null,
+          mergeable_state: "unknown",
+        },
+      },
+      makeConfig(),
+      fakeGithub(),
+    );
+    expect(pending.triggers).toEqual([]);
+
+    const draft = await classifyWebhookEvent(
+      "pull_request",
+      {
+        action: "opened",
+        repository: { full_name: "acme/widgets" },
+        pull_request: {
+          number: 796,
+          state: "open",
+          draft: true,
+          html_url: "https://github.com/acme/widgets/pull/796",
+          user: { login: "octocat" },
+          head: { ref: "fix/mq", sha: "abc1234567890" },
+          base: { ref: "main" },
+          mergeable: false,
+          mergeable_state: "dirty",
+        },
+      },
+      makeConfig({ includeDrafts: false }),
+      fakeGithub(),
+    );
+    expect(draft.triggers).toEqual([]);
+  });
+
+  test("falls back to fetchPullRequest when pull_request.synchronize omits mergeability fields", async () => {
+    const res = await classifyWebhookEvent(
+      "pull_request",
+      {
+        action: "synchronize",
+        repository: { full_name: "acme/widgets" },
+        pull_request: {
+          number: 796,
+          state: "open",
+          draft: false,
+          title: "Fix",
+          html_url: "https://github.com/acme/widgets/pull/796",
+          user: { login: "octocat" },
+          head: { ref: "fix/mq", sha: "oldsha000" },
+          base: { ref: "main" },
+          updated_at: "2026-11-30T12:00:00Z",
+        },
+      },
+      makeConfig(),
+      fakeGithub({
+        repo: "acme/widgets",
+        number: 796,
+        title: "Fix",
+        url: "https://github.com/acme/widgets/pull/796",
+        state: "OPEN",
+        isDraft: false,
+        merged: false,
+        mergeable: "CONFLICTING",
+        mergeStateStatus: "DIRTY",
+        headRefName: "fix/mq",
+        headSha: "newsha999",
+        baseRefName: "main",
+        author: "octocat",
+      }),
+    );
+
+    expect(res.triggers).toHaveLength(1);
+    expect(res.triggers[0]!.kind).toBe("merge_conflict");
+    expect(res.triggers[0]!.mode).toBe("full-stop");
+    expect(res.triggers[0]!.dedupeKey).toBe("merge-conflict:newsha999:main");
+  });
+
+  test("retries once when live lookup returns UNKNOWN before resolving to CONFLICTING", async () => {
+    let calls = 0;
+    const github: Pick<GitHubClient, "fetchPullRequest" | "findOpenPrsByCommit"> = {
+      async fetchPullRequest() {
+        calls++;
+        return {
+          repo: "acme/widgets",
+          number: 796,
+          title: "Fix",
+          url: "https://github.com/acme/widgets/pull/796",
+          state: "OPEN",
+          isDraft: false,
+          merged: false,
+          mergeable: calls === 1 ? "UNKNOWN" : "CONFLICTING",
+          mergeStateStatus: calls === 1 ? "UNKNOWN" : "DIRTY",
+          headRefName: "fix/mq",
+          headSha: "sha-retry",
+          baseRefName: "main",
+          author: "octocat",
+        };
+      },
+      async findOpenPrsByCommit() {
+        return [];
+      },
+    };
+
+    const res = await classifyWebhookEvent(
+      "pull_request",
+      {
+        action: "synchronize",
+        repository: { full_name: "acme/widgets" },
+        pull_request: {
+          number: 796,
+          state: "open",
+          draft: false,
+          title: "Fix",
+          html_url: "https://github.com/acme/widgets/pull/796",
+          user: { login: "octocat" },
+          head: { ref: "fix/mq", sha: "sha-retry" },
+          base: { ref: "main" },
+        },
+      },
+      makeConfig(),
+      github,
+      { mergeabilityRetryDelayMs: 0 },
+    );
+
+    expect(calls).toBe(2);
+    expect(res.triggers).toHaveLength(1);
+    expect(res.triggers[0]!.kind).toBe("merge_conflict");
+    expect(res.triggers[0]!.dedupeKey).toBe("merge-conflict:sha-retry:main");
   });
 });
