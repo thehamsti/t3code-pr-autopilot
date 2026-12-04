@@ -35,6 +35,7 @@ export async function execCommand(cmd: string[], opts: ExecOptions = {}): Promis
   });
 
   let timedOut = false;
+  let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
   const timer =
     timeoutMs > 0
       ? setTimeout(() => {
@@ -44,6 +45,13 @@ export async function execCommand(cmd: string[], opts: ExecOptions = {}): Promis
           } catch {
             // ignore
           }
+          forceKillTimer = setTimeout(() => {
+            try {
+              proc.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+          }, 2_000);
         }, timeoutMs)
       : undefined;
 
@@ -65,6 +73,7 @@ export async function execCommand(cmd: string[], opts: ExecOptions = {}): Promis
     return { exitCode, stdout, stderr };
   } finally {
     if (timer) clearTimeout(timer);
+    if (forceKillTimer) clearTimeout(forceKillTimer);
   }
 }
 

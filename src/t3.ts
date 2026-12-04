@@ -1,5 +1,5 @@
 import { join, resolve } from "node:path";
-import type { Runner } from "./environments.ts";
+import { shellQuote, type Runner } from "./environments.ts";
 import { ExecError, type ExecOptions, type ExecResult } from "./exec.ts";
 import { log } from "./logger.ts";
 import { buildCleanupPrompt } from "./prompts.ts";
@@ -150,13 +150,25 @@ fi | sort -u | while read -r pid; do kill -TERM "$pid" 2>/dev/null && echo "$pid
 
   async listThreads(projectPaths: string[]): Promise<ProjectThreadSummary[]> {
     if (projectPaths.length === 0) return [];
-    const base = this.baseArgs().map((a) => `'${a}'`).join(" ");
+    const base = this.baseArgs().map(shellQuote).join(" ");
     const script = `for p in "$@"; do t3 thread list ${base} --project "$p" --json 2>/dev/null | tr -d '\\n'; echo; done`;
     const res = await this.run(["sh", "-c", script, "sh", ...projectPaths], { timeoutMs: 120_000 });
     const byId = new Map<string, ProjectThreadSummary>();
     for (const line of res.stdout.split("\n")) {
       if (!line.startsWith("[")) continue;
-      for (const t of JSON.parse(line) as Array<Record<string, any>>) {
+      let parsed: Array<Record<string, any>>;
+      try {
+        const value = JSON.parse(line);
+        if (!Array.isArray(value)) continue;
+        parsed = value as Array<Record<string, any>>;
+      } catch (err) {
+        log.warn("Skipping malformed JSON line from t3 thread list", {
+          error: err instanceof Error ? err.message : String(err),
+          preview: line.slice(0, 120),
+        });
+        continue;
+      }
+      for (const t of parsed) {
         byId.set(String(t.threadId), {
           threadId: String(t.threadId),
           status: String(t.status ?? ""),
@@ -202,17 +214,11 @@ fi | sort -u | while read -r pid; do kill -TERM "$pid" 2>/dev/null && echo "$pid
       baseRef = `origin/pr-head/${prNumber}`;
     }
 
-    // Check if local branch already exists or is checked out in any worktree
-    const wtList = await this.run(["git", "-C", repoPath, "worktree", "list", "--porcelain"]);
-    const checkedOutBranches = parseWorktreeBranches(wtList.stdout);
-    const localRefCheck = await this.run([
-      "git",
-      "-C",
-      repoPath,
-      "show-ref",
-      "--verify",
-      `refs/heads/${headRefName}`,
+    const [wtList, localRefCheck] = await Promise.all([
+      this.run(["git", "-C", repoPath, "worktree", "list", "--porcelain"]),
+      this.run(["git", "-C", repoPath, "show-ref", "--verify", `refs/heads/${headRefName}`]),
     ]);
+    const checkedOutBranches = parseWorktreeBranches(wtList.stdout);
 
     const branchAlreadyExists = localRefCheck.exitCode === 0;
     const branchCheckedOut = checkedOutBranches.has(headRefName);

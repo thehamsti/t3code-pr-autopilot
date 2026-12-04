@@ -45,4 +45,30 @@ describe("discoverLocalRepos", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test("prefers canonical repo basename and skips worktrees directories", () => {
+    const root = mkdtempSync(join(tmpdir(), "t3code-pr-autopilot-repos-canon-"));
+    try {
+      const aliasClone = join(root, "a-dir", "repo-a-copy");
+      const canonicalClone = join(root, "b-dir", "repo-a");
+      const insideWorktrees = join(root, "worktrees", "repo-b");
+      for (const [dir, repo] of [
+        [aliasClone, "Acme/Repo-A"],
+        [canonicalClone, "Acme/Repo-A"],
+        [insideWorktrees, "Acme/Repo-B"],
+      ] as const) {
+        mkdirSync(join(dir, ".git"), { recursive: true });
+        writeFileSync(
+          join(dir, ".git", "config"),
+          `[remote "origin"]\n\turl = git@github.com:${repo}.git\n`,
+        );
+      }
+
+      const map = discoverLocalRepos([root], 3);
+      expect(map.get("acme/repo-a")).toBe(canonicalClone);
+      expect(map.has("acme/repo-b")).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

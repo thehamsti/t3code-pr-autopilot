@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { log } from "./logger.ts";
 
 /**
@@ -83,6 +83,7 @@ const SKIP_DIR_NAMES = new Set([
   "__pycache__",
   ".cache",
   ".turbo",
+  "worktrees",
 ]);
 
 export function discoverLocalRepos(
@@ -99,10 +100,15 @@ export function discoverLocalRepos(
     const originUrl = readOriginUrlFromGitDir(dir);
     if (originUrl) {
       const repo = parseGitHubRepoFromRemoteUrl(originUrl);
-      if (repo && !result.has(repo)) {
-        result.set(repo, resolve(dir));
+      if (repo) {
+        const resolved = resolve(dir);
+        const repoName = repo.split("/")[1]!;
+        const current = result.get(repo);
+        const isCanonical = basename(resolved).toLowerCase() === repoName;
+        if (!current || (isCanonical && basename(current).toLowerCase() !== repoName)) {
+          result.set(repo, resolved);
+        }
       }
-      // Do not descend inside a git repository
       return;
     }
 

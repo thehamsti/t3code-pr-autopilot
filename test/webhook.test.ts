@@ -97,4 +97,69 @@ describe("startWebhookServer", () => {
       state.close();
     }
   });
+
+  test("enforces constant-time Bearer adminToken on POST /poll", async () => {
+    const state = new StateStore(":memory:");
+    let polled = 0;
+    const config = {
+      ...getDefaultConfig(),
+      host: "127.0.0.1",
+      port: 0,
+      adminToken: "secret-admin-token",
+    };
+    const server = startWebhookServer(config, state, {
+      onWebhook: async () => {},
+      onManualPoll: async () => {
+        polled++;
+      },
+      getStatus: () => ({ ok: true }),
+    });
+    try {
+      const base = `http://${server.hostname}:${server.port}`;
+      expect((await fetch(`${base}/poll`, { method: "POST" })).status).toBe(401);
+      expect(
+        (
+          await fetch(`${base}/poll`, {
+            method: "POST",
+            headers: { authorization: "Bearer wrong-token" },
+          })
+        ).status,
+      ).toBe(401);
+      expect(
+        (
+          await fetch(`${base}/poll`, {
+            method: "POST",
+            headers: { authorization: "Bearer secret-admin-token" },
+          })
+        ).status,
+      ).toBe(202);
+      await Bun.sleep(10);
+      expect(polled).toBe(1);
+    } finally {
+      server.stop(true);
+      state.close();
+    }
+  });
+});
+
+describe("StateStore.pruneOldRecords", () => {
+  test("prunes webhook deliveries on a shorter retention window than processed triggers", () => {
+    const state = new StateStore(":memory:");
+    try {
+      expect(state.recordDeliveryIfNew("d-old", "check_run")).toBe(true);
+      state.markTriggerProcessed("acme/widgets#1", "ci:sha:test", "ci_failure", "poll");
+
+      const fiveDaysAgo = new Date(Date.now() - 5 * 86_400_000).toISOString();
+      const db = (state as unknown as { db: import("bun:sqlite").Database }).db;
+      db.run("UPDATE webhook_deliveries SET received_at = ? WHERE delivery_id = 'd-old'", [fiveDaysAgo]);
+      db.run("UPDATE processed_triggers SET created_at = ? WHERE pr_key = 'acme/widgets#1'", [fiveDaysAgo]);
+
+      state.pruneOldRecords(30, 3);
+
+      expect(state.recordDeliveryIfNew("d-old", "check_run")).toBe(true);
+      expect(state.hasProcessedTrigger("acme/widgets#1", "ci:sha:test")).toBe(true);
+    } finally {
+      state.close();
+    }
+  });
 });

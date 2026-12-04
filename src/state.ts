@@ -163,6 +163,7 @@ export class StateStore {
 
       CREATE INDEX IF NOT EXISTS idx_pr_sessions_status ON pr_sessions(status);
       CREATE INDEX IF NOT EXISTS idx_processed_triggers_created ON processed_triggers(created_at);
+      CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_received ON webhook_deliveries(received_at);
     `);
     this.addColumnIfMissing("pr_sessions", "environment", `environment TEXT NOT NULL DEFAULT '${hostname().replaceAll("'", "")}'`);
   }
@@ -426,9 +427,13 @@ export class StateStore {
     ]);
   }
 
-  pruneOldRecords(maxAgeDays = 30): void {
-    const cutoff = new Date(Date.now() - maxAgeDays * 86_400_000).toISOString();
-    this.db.run("DELETE FROM webhook_deliveries WHERE received_at < ?", [cutoff]);
-    this.db.run("DELETE FROM processed_triggers WHERE created_at < ?", [cutoff]);
+  pruneOldRecords(maxAgeDays = 30, deliveryMaxAgeDays = 3): void {
+    const triggerCutoff = new Date(Date.now() - maxAgeDays * 86_400_000).toISOString();
+    const deliveryCutoff = new Date(
+      Date.now() - Math.min(maxAgeDays, deliveryMaxAgeDays) * 86_400_000,
+    ).toISOString();
+    this.db.run("DELETE FROM webhook_deliveries WHERE received_at < ?", [deliveryCutoff]);
+    this.db.run("DELETE FROM processed_triggers WHERE created_at < ?", [triggerCutoff]);
+    this.db.run("PRAGMA wal_checkpoint(PASSIVE);");
   }
 }

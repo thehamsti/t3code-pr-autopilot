@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -164,6 +164,56 @@ async function runSetupWebhook(
   console.log(`Events: ${WEBHOOK_EVENTS.join(", ")}`);
 }
 
+export function resolveServicePaths(opts: {
+  homeDir?: string;
+  env?: Record<string, string | undefined>;
+  which?: (bin: string) => string | null;
+  exists?: (path: string) => boolean;
+  execPath?: string;
+} = {}): { bunPath: string; pathDirs: string[] } {
+  const home = opts.homeDir ?? homedir();
+  const env = opts.env ?? process.env;
+  const which = opts.which ?? ((bin: string) => Bun.which(bin));
+  const exists = opts.exists ?? existsSync;
+  const execPath = opts.execPath ?? process.execPath;
+
+  const miseDataDir = env.MISE_DATA_DIR || join(env.XDG_DATA_HOME || join(home, ".local", "share"), "mise");
+  const miseShimsDir = join(miseDataDir, "shims");
+  const miseInstallsPrefix = `${join(miseDataDir, "installs")}/`;
+  const localBinDir = join(home, ".local", "bin");
+  const hasMiseShims = exists(miseShimsDir);
+
+  const isEphemeralMisePath = (p: string): boolean =>
+    p.startsWith(miseInstallsPrefix) || /(?:^|\/)mise\/installs\//.test(p);
+
+  const resolvedBun = which("bun");
+  const bunShim = join(miseShimsDir, "bun");
+  const bunPath =
+    hasMiseShims && exists(bunShim) && (!resolvedBun || isEphemeralMisePath(resolvedBun))
+      ? bunShim
+      : (resolvedBun ?? execPath);
+
+  const dirs: string[] = [];
+  if (hasMiseShims) dirs.push(miseShimsDir);
+  if (exists(localBinDir)) dirs.push(localBinDir);
+
+  for (const bin of ["bun", "gh", "t3", "git", "ssh", "sqlite3"]) {
+    const resolved = which(bin);
+    if (!resolved) continue;
+    if (hasMiseShims && isEphemeralMisePath(resolved) && exists(join(miseShimsDir, bin))) {
+      continue;
+    }
+    dirs.push(dirname(resolved));
+  }
+
+  if (!isEphemeralMisePath(execPath) || !hasMiseShims || !exists(bunShim)) {
+    dirs.push(dirname(execPath));
+  }
+
+  dirs.push("/usr/local/bin", "/usr/bin", "/bin");
+  return { bunPath, pathDirs: [...new Set(dirs)] };
+}
+
 export function renderSystemdUnit(opts: {
   workingDirectory: string;
   bunPath: string;
@@ -184,6 +234,10 @@ Environment=LOG_LEVEL=info
 ExecStart=${opts.bunPath} run ${join(opts.workingDirectory, "src", "cli.ts")} start${configArg}
 Restart=on-failure
 RestartSec=10
+TimeoutStopSec=15
+Nice=5
+MemoryHigh=512M
+SyslogIdentifier=${SERVICE_NAME}
 
 [Install]
 WantedBy=default.target
@@ -206,6 +260,8 @@ Type=oneshot
 WorkingDirectory=${opts.workingDirectory}
 Environment=PATH=${opts.pathDirs.join(":")}
 ExecStart=${opts.bunPath} run ${join(opts.workingDirectory, "src", "cli.ts")} self-update --channel ${opts.channel} --restart ${SERVICE_NAME}
+Nice=10
+SyslogIdentifier=${SERVICE_NAME}-update
 `,
     timer: `[Unit]
 Description=Check for t3code-pr-autopilot updates every ${opts.intervalMinutes} minutes
@@ -235,21 +291,12 @@ function installSystemdService(configPath: string | undefined, channel: UpdateCh
   if (missing.length > 0) {
     throw new Error(`install-service needs ${missing.join(", ")} on PATH`);
   }
-  const pathDirs = [
-    ...new Set([
-      dirname(process.execPath),
-      ...["gh", "t3", "git", "ssh"].map((bin) => Bun.which(bin)).filter((p): p is string => Boolean(p)).map((p) => dirname(p)),
-      "/usr/local/bin",
-      "/usr/bin",
-      "/bin",
-    ]),
-  ];
+  const { bunPath, pathDirs } = resolveServicePaths();
   const unitDir = join(homedir(), ".config", "systemd", "user");
   const unitPath = join(unitDir, "t3code-pr-autopilot.service");
   mkdirSync(unitDir, { recursive: true });
   rmSync(unitPath, { force: true });
   const workingDirectory = resolve(import.meta.dir, "..");
-  const bunPath = Bun.which("bun") ?? process.execPath;
   writeFileSync(unitPath, renderSystemdUnit({ workingDirectory, bunPath, pathDirs, configPath }));
   const update = renderUpdateUnits({
     workingDirectory,
@@ -416,7 +463,7 @@ async function main(): Promise<void> {
           console.log(`No active session for ${raw}`);
           continue;
         }
-        orchestrator.enqueueResume(session, "manual requeue");
+        orchestrator.enqueueResume(session, "manual requeue", 0, true);
         console.log(`Queued resume for ${session.prKey} @${session.environment}`);
       }
     } finally {

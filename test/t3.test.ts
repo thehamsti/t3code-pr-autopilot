@@ -323,3 +323,21 @@ describe("CliT3Client.cleanupSession", () => {
     expect(calls.some((argv) => argv[0] === "git" && argv[3] === "branch" && argv[4] === "-D")).toBe(true);
   });
 });
+
+describe("CliT3Client.listThreads", () => {
+  test("skips truncated or malformed JSON lines without crashing", async () => {
+    const runner: Runner = async () => ({
+      exitCode: 0,
+      stdout: [
+        JSON.stringify([{ threadId: "t-1", status: "completed", title: "Good", createdBy: "agent", pullRequests: [] }]),
+        '[{"threadId":"truncated-json"',
+        JSON.stringify([{ threadId: "t-2", status: "running", title: "Also good", createdBy: "user", pullRequests: [] }]),
+      ].join("\n"),
+      stderr: "",
+    });
+
+    const client = new CliT3Client(runner, "/t3");
+    const threads = await client.listThreads(["/repos/a", "/repos/b", "/repos/c"]);
+    expect(threads.map((t) => t.threadId)).toEqual(["t-1", "t-2"]);
+  });
+});

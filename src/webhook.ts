@@ -67,8 +67,9 @@ export function startWebhookServer(
 
       if (req.method === "POST" && url.pathname === "/poll") {
         if (config.adminToken) {
-          const auth = req.headers.get("authorization") ?? "";
-          if (auth !== `Bearer ${config.adminToken}`) {
+          const expected = Buffer.from(`Bearer ${config.adminToken}`, "utf8");
+          const actual = Buffer.from(req.headers.get("authorization") ?? "", "utf8");
+          if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
             return Response.json({ error: "Unauthorized" }, { status: 401 });
           }
         }

@@ -1,4 +1,4 @@
-import { execOrThrow } from "./exec.ts";
+import { ExecError, execOrThrow, type ExecOptions, type ExecResult } from "./exec.ts";
 import { log } from "./logger.ts";
 import type {
   CheckFailureInfo,
@@ -401,9 +401,58 @@ export function parseGraphqlPrNode(node: any): PrSnapshot | null {
   };
 }
 
+const TRANSIENT_GITHUB_ERROR_RE =
+  /HTTP (?:500|502|503|504)\b|502 Bad Gateway|503 Service Unavailable|504 Gateway|unexpected EOF|connection reset by peer|TLS handshake timeout|i\/o timeout|ECONNRESET|ETIMEDOUT/i;
+
+export function isTransientGitHubError(err: unknown): boolean {
+  if (err instanceof ExecError) {
+    if (err.exitCode === 124) return true;
+    return TRANSIENT_GITHUB_ERROR_RE.test(`${err.stderr}\n${err.message}`);
+  }
+  if (err instanceof Error) {
+    return TRANSIENT_GITHUB_ERROR_RE.test(err.message);
+  }
+  return false;
+}
+
+const COMMIT_PRS_CACHE_TTL_MS = 60_000;
+const COMMIT_PRS_CACHE_MAX = 500;
+
 export class GhCliGitHubClient implements GitHubClient {
+  private readonly run: (cmd: string[], opts?: ExecOptions) => Promise<ExecResult>;
+  private readonly retryDelaysMs: number[];
+  private readonly commitPrsCache = new Map<string, { at: number; value: PrBasicInfo[] }>();
+  private readonly commitPrsInFlight = new Map<string, Promise<PrBasicInfo[]>>();
+
+  constructor(opts: {
+    exec?: (cmd: string[], opts?: ExecOptions) => Promise<ExecResult>;
+    retryDelaysMs?: number[];
+  } = {}) {
+    this.run = opts.exec ?? execOrThrow;
+    this.retryDelaysMs = opts.retryDelaysMs ?? [1_000, 3_000];
+  }
+
+  private async runGh(args: string[], opts?: ExecOptions): Promise<ExecResult> {
+    let attempt = 0;
+    while (true) {
+      try {
+        return await this.run(["gh", ...args], opts);
+      } catch (err) {
+        const delayMs = this.retryDelaysMs[attempt];
+        if (delayMs === undefined || !isTransientGitHubError(err)) throw err;
+        attempt++;
+        log.warn("Transient GitHub API error; retrying", {
+          attempt,
+          delayMs,
+          error: err instanceof Error ? err.message.slice(0, 200) : String(err),
+        });
+        if (delayMs > 0) await Bun.sleep(delayMs);
+      }
+    }
+  }
+
   async resolveCurrentUser(): Promise<string> {
-    const { stdout } = await execOrThrow(["gh", "api", "user", "--jq", ".login"], {
+    const { stdout } = await this.runGh(["api", "user", "--jq", ".login"], {
       timeoutMs: 15_000,
     });
     const login = stdout.trim();
@@ -441,7 +490,7 @@ export class GhCliGitHubClient implements GitHubClient {
         args.push("-f", `cursor=${cursor}`);
       }
 
-      const { stdout } = await execOrThrow(["gh", ...args], { timeoutMs: 30_000 });
+      const { stdout } = await this.runGh(args, { timeoutMs: 45_000 });
       const parsed = JSON.parse(stdout);
       if (parsed.errors?.length) {
         log.warn("GraphQL partial errors while fetching open PRs", {
@@ -484,14 +533,13 @@ export class GhCliGitHubClient implements GitHubClient {
   ): Promise<void> {
     if (unknownById.size === 0) return;
 
-    // GitHub computes PR mergeability lazily after a push; a short follow-up fetch resolves most UNKNOWN states.
     await Bun.sleep(2_000);
 
     const ids = [...unknownById.keys()];
     for (let i = 0; i < ids.length; i += 50) {
       const batch = ids.slice(i, i + 50);
       try {
-        const { stdout } = await execOrThrow(["gh", "api", "graphql", "--input", "-"], {
+        const { stdout } = await this.runGh(["api", "graphql", "--input", "-"], {
           stdin: JSON.stringify({
             query: RESOLVE_MERGEABILITY_GRAPHQL,
             variables: { ids: batch },
@@ -514,9 +562,8 @@ export class GhCliGitHubClient implements GitHubClient {
     if (!owner || !name) return null;
 
     try {
-      const { stdout } = await execOrThrow(
+      const { stdout } = await this.runGh(
         [
-          "gh",
           "api",
           "graphql",
           "-f",
@@ -559,40 +606,61 @@ export class GhCliGitHubClient implements GitHubClient {
   }
 
   async findOpenPrsByCommit(repo: string, sha: string, author: string): Promise<PrBasicInfo[]> {
-    try {
-      const { stdout } = await execOrThrow(
-        ["gh", "api", `repos/${repo}/commits/${sha}/pulls`],
-        { timeoutMs: 15_000 },
-      );
-      const list = JSON.parse(stdout) as any[];
-      const targetAuthor = author.toLowerCase();
-      return list
-        .filter(
-          (pr) =>
-            pr &&
-            pr.state === "open" &&
-            String(pr.user?.login ?? "").toLowerCase() === targetAuthor,
-        )
-        .map((pr) => ({
-          repo,
-          number: pr.number,
-          title: String(pr.title ?? ""),
-          url: String(pr.html_url ?? ""),
-          state: "OPEN" as const,
-          isDraft: Boolean(pr.draft),
-          merged: false,
-          headRefName: String(pr.head?.ref ?? ""),
-          headSha: String(pr.head?.sha ?? sha),
-          baseRefName: String(pr.base?.ref ?? ""),
-          author: String(pr.user?.login ?? ""),
-        }));
-    } catch (err) {
-      log.debug("Failed to look up PRs for commit", {
-        repo,
-        sha,
-        error: err instanceof Error ? err.message : String(err),
-      });
-      return [];
+    const cacheKey = `${repo.toLowerCase()}@${sha}:${author.toLowerCase()}`;
+    const cached = this.commitPrsCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < COMMIT_PRS_CACHE_TTL_MS) {
+      return cached.value;
     }
+    const existing = this.commitPrsInFlight.get(cacheKey);
+    if (existing) return existing;
+
+    const task = (async (): Promise<PrBasicInfo[]> => {
+      try {
+        const { stdout } = await this.runGh(
+          ["api", `repos/${repo}/commits/${sha}/pulls`],
+          { timeoutMs: 15_000 },
+        );
+        const list = JSON.parse(stdout) as any[];
+        const targetAuthor = author.toLowerCase();
+        const found = list
+          .filter(
+            (pr) =>
+              pr &&
+              pr.state === "open" &&
+              String(pr.user?.login ?? "").toLowerCase() === targetAuthor,
+          )
+          .map((pr) => ({
+            repo,
+            number: pr.number,
+            title: String(pr.title ?? ""),
+            url: String(pr.html_url ?? ""),
+            state: "OPEN" as const,
+            isDraft: Boolean(pr.draft),
+            merged: false,
+            headRefName: String(pr.head?.ref ?? ""),
+            headSha: String(pr.head?.sha ?? sha),
+            baseRefName: String(pr.base?.ref ?? ""),
+            author: String(pr.user?.login ?? ""),
+          }));
+        if (this.commitPrsCache.size >= COMMIT_PRS_CACHE_MAX) {
+          const oldestKey = this.commitPrsCache.keys().next().value;
+          if (oldestKey !== undefined) this.commitPrsCache.delete(oldestKey);
+        }
+        this.commitPrsCache.set(cacheKey, { at: Date.now(), value: found });
+        return found;
+      } catch (err) {
+        log.debug("Failed to look up PRs for commit", {
+          repo,
+          sha,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return [];
+      } finally {
+        this.commitPrsInFlight.delete(cacheKey);
+      }
+    })();
+
+    this.commitPrsInFlight.set(cacheKey, task);
+    return task;
   }
 }

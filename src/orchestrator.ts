@@ -1,5 +1,5 @@
 import { classifySnapshot, classifyWebhookEvent } from "./classifier.ts";
-import type { ExecutionEnvironment, HostHealth } from "./environments.ts";
+import type { ExecutionEnvironment, HostHealth, TrackedThreadState } from "./environments.ts";
 import type { GitHubClient } from "./github.ts";
 import { log } from "./logger.ts";
 import { selectModelOrder } from "./models.ts";
@@ -164,7 +164,13 @@ export class Orchestrator {
       pollIntervalSeconds: this.config.pollIntervalSeconds,
       lastPollAt: this.state.getMeta("last_poll_at"),
       pollingInProgress: this.polling,
-      environments: this.lastSnapshots,
+      environments: this.lastSnapshots.map((s) => ({
+        name: s.name,
+        health: s.health,
+        capacity: s.capacity,
+        busy: s.busy,
+        busyThreads: s.busyThreads,
+      })),
       queue: this.state.listJobs().map((j) => ({
         prKey: j.prKey,
         kind: j.kind,
@@ -251,18 +257,26 @@ export class Orchestrator {
     return true;
   }
 
-  enqueueResume(session: TrackedSession, reason: string, delayMs = 0): void {
+  enqueueResume(session: TrackedSession, reason: string, delayMs = 0, force = false): void {
     const attemptsKey = `resume_attempts:${session.prKey}:${session.threadId}`;
-    const attempts = Number.parseInt(this.state.getMeta(attemptsKey) ?? "0", 10);
-    if (attempts >= MAX_AUTO_RESUMES) {
-      log.warn("Session exhausted automatic resumes; leaving it for a human", {
-        prKey: session.prKey,
-        threadId: session.threadId,
-        attempts,
-      });
-      return;
+    const exhaustedKey = `resume_exhausted:${session.prKey}:${session.threadId}`;
+    if (force) {
+      this.state.setMeta(exhaustedKey, "0");
+      this.state.setMeta(attemptsKey, "0");
+    } else {
+      if (this.state.getMeta(exhaustedKey) === "1") return;
+      const attempts = Number.parseInt(this.state.getMeta(attemptsKey) ?? "0", 10);
+      if (attempts >= MAX_AUTO_RESUMES) {
+        this.state.setMeta(exhaustedKey, "1");
+        log.warn("Session exhausted automatic resumes; leaving it for a human", {
+          prKey: session.prKey,
+          threadId: session.threadId,
+          attempts,
+        });
+        return;
+      }
+      this.state.setMeta(attemptsKey, String(attempts + 1));
     }
-    this.state.setMeta(attemptsKey, String(attempts + 1));
     this.state.upsertJob({
       prKey: session.prKey,
       repo: session.repo,
@@ -299,7 +313,10 @@ export class Orchestrator {
     return this.scheduling;
   }
 
-  private async snapshotEnvironments(): Promise<EnvironmentSnapshot[]> {
+  private async snapshotEnvironments(): Promise<{
+    snapshots: EnvironmentSnapshot[];
+    trackedStatesByEnv: Map<string, Map<string, TrackedThreadState> | null>;
+  }> {
     const sessionsByEnv = new Map<string, TrackedSession[]>();
     for (const s of this.state.listActiveSessions()) {
       const list = sessionsByEnv.get(s.environment) ?? [];
@@ -307,38 +324,78 @@ export class Orchestrator {
       sessionsByEnv.set(s.environment, list);
     }
 
-    return Promise.all(
+    const trackedStatesByEnv = new Map<string, Map<string, TrackedThreadState> | null>();
+    const snapshots = await Promise.all(
       this.environments.map(async (env) => {
         const health = await env.probeHealth();
         const busyThreads: EnvironmentSnapshot["busyThreads"] = [];
         let threads: ProjectThreadSummary[] = [];
         let runningIds: Set<string> | null = null;
+        const envSessions = sessionsByEnv.get(env.name) ?? [];
+
         if (health.reachable && !this.config.dryRun) {
-          const [running, listed] = await Promise.all([
-            env.listRunningThreadIds(),
-            env.listRepos().then((repos) => env.t3.listThreads([...new Set(repos.values())])),
-          ]);
-          threads = listed;
-          runningIds = running ? new Set(running) : null;
-          const census = new Map(threads.map((t) => [t.threadId, t.status]));
-          for (const session of sessionsByEnv.get(env.name) ?? []) {
-            const isRunning = runningIds?.has(session.threadId) ?? false;
-            const status = isRunning
-              ? "running"
-              : (census.get(session.threadId) ?? (await env.t3.showThread(session.threadId))?.status);
-            if (isRunning) {
-              busyThreads.push({
-                prKey: session.prKey,
-                threadId: session.threadId,
-                worktreePath: session.worktreePath,
-                lastDispatchedAt: session.lastDispatchedAt,
-              });
-            } else if (
-              status &&
-              RESUMABLE_FAILURE_STATUSES.has(status) &&
-              !this.state.getJob(session.prKey)
-            ) {
-              this.enqueueResume(session, `thread status ${status}`);
+          if (env.listThreadStates) {
+            const [running, trackedStates] = await Promise.all([
+              env.listRunningThreadIds(),
+              env.listThreadStates(envSessions.map((s) => s.threadId)),
+            ]);
+            runningIds = running ? new Set(running) : null;
+            trackedStatesByEnv.set(env.name, trackedStates);
+
+            for (const session of envSessions) {
+              const isRunning = runningIds?.has(session.threadId) ?? false;
+              if (isRunning) {
+                busyThreads.push({
+                  prKey: session.prKey,
+                  threadId: session.threadId,
+                  worktreePath: session.worktreePath,
+                  lastDispatchedAt: session.lastDispatchedAt,
+                });
+                continue;
+              }
+              const state = trackedStates?.get(session.threadId);
+              if (
+                state &&
+                !state.archived &&
+                !state.settled &&
+                RESUMABLE_FAILURE_STATUSES.has(state.status) &&
+                !this.state.getJob(session.prKey)
+              ) {
+                this.enqueueResume(session, `thread status ${state.status}`);
+              }
+            }
+          } else {
+            const [running, listed] = await Promise.all([
+              env.listRunningThreadIds(),
+              env.listRepos().then((repos) => env.t3.listThreads([...new Set(repos.values())])),
+            ]);
+            threads = listed;
+            runningIds = running ? new Set(running) : null;
+            const census = new Map(threads.map((t) => [t.threadId, t.status]));
+            for (const session of envSessions) {
+              const isRunning = runningIds?.has(session.threadId) ?? false;
+              let status: string | undefined = isRunning ? "running" : census.get(session.threadId);
+              let skipResume = false;
+              if (!isRunning && status === undefined) {
+                const shown = await env.t3.showThread(session.threadId);
+                status = shown?.status;
+                if (!shown || shown.archived || shown.settled) skipResume = true;
+              }
+              if (isRunning) {
+                busyThreads.push({
+                  prKey: session.prKey,
+                  threadId: session.threadId,
+                  worktreePath: session.worktreePath,
+                  lastDispatchedAt: session.lastDispatchedAt,
+                });
+              } else if (
+                !skipResume &&
+                status &&
+                RESUMABLE_FAILURE_STATUSES.has(status) &&
+                !this.state.getJob(session.prKey)
+              ) {
+                this.enqueueResume(session, `thread status ${status}`);
+              }
             }
           }
         }
@@ -356,6 +413,8 @@ export class Orchestrator {
         };
       }),
     );
+
+    return { snapshots, trackedStatesByEnv };
   }
 
   private async shedOverload(snapshots: EnvironmentSnapshot[]): Promise<void> {
@@ -399,7 +458,7 @@ export class Orchestrator {
   }
 
   private async schedulerTick(): Promise<SchedulerSummary> {
-    const snapshots = await this.snapshotEnvironments();
+    const { snapshots, trackedStatesByEnv } = await this.snapshotEnvironments();
     this.lastSnapshots = snapshots;
     if (!this.config.dryRun) await this.shedOverload(snapshots);
 
@@ -408,7 +467,20 @@ export class Orchestrator {
 
     for (const job of this.state.listReadyJobs(nowIso)) {
       if (this.stopped) break;
-      const outcome = await this.dispatchJob(job, snapshots).catch(
+      const anySlot = snapshots.some((s) => this.hasSlot(s));
+      const existingSession = this.state.getActiveSession(job.prKey);
+      const existingIsBusy = Boolean(
+        existingSession &&
+          job.kind !== "resume" &&
+          snapshots.some(
+            (s) =>
+              s.name === existingSession.environment &&
+              s.busyThreads.some((bt) => bt.prKey === job.prKey),
+          ),
+      );
+      if (!anySlot && !existingIsBusy) continue;
+
+      const outcome = await this.dispatchJob(job, snapshots, trackedStatesByEnv).catch(
         (err): DispatchOutcome => ({
           kind: "deferred",
           delayMs: 5 * 60_000,
@@ -465,7 +537,11 @@ export class Orchestrator {
     return Boolean(snap && snap.busy < snap.capacity);
   }
 
-  private async dispatchJob(job: PrJob, snapshots: EnvironmentSnapshot[]): Promise<DispatchOutcome> {
+  private async dispatchJob(
+    job: PrJob,
+    snapshots: EnvironmentSnapshot[],
+    trackedStatesByEnv: Map<string, Map<string, TrackedThreadState> | null>,
+  ): Promise<DispatchOutcome> {
     const livePr = await this.github.fetchPullRequest(job.repo, job.prNumber);
     if (!livePr) return { kind: "deferred", delayMs: 5 * 60_000, reason: "PR metadata unavailable" };
     if (livePr.state !== "OPEN") {
@@ -509,7 +585,13 @@ export class Orchestrator {
 
     const existing = this.state.getActiveSession(activeJob.prKey);
     if (existing) {
-      const outcome = await this.followUpExisting(activeJob, existing, pr, snapshots);
+      const outcome = await this.followUpExisting(
+        activeJob,
+        existing,
+        pr,
+        snapshots,
+        trackedStatesByEnv,
+      );
       if (outcome) return outcome;
     }
 
@@ -537,7 +619,13 @@ export class Orchestrator {
       }
       if (adopted) {
         this.state.upsertSession(adopted);
-        const outcome = await this.followUpExisting(activeJob, adopted, pr, snapshots);
+        const outcome = await this.followUpExisting(
+          activeJob,
+          adopted,
+          pr,
+          snapshots,
+          trackedStatesByEnv,
+        );
         if (outcome) return outcome;
       }
     }
@@ -559,7 +647,9 @@ export class Orchestrator {
     candidates: Array<{ env: ExecutionEnvironment; snap: EnvironmentSnapshot; projectPath: string }>,
   ): Promise<TrackedSession | "blocking" | null> {
     for (const { env, snap, projectPath } of candidates) {
-      const linked = snap.threads.filter((t) => linksPr(t, job.repo, job.prNumber));
+      const linked = env.findThreadsForPr
+        ? await env.findThreadsForPr(job.repo, job.prNumber, projectPath)
+        : snap.threads.filter((t) => linksPr(t, job.repo, job.prNumber));
       if (linked.some((t) => FOREIGN_BLOCKING_STATUSES.has(t.status))) return "blocking";
       for (const t of linked) {
         if (!isDispatcherThread(t) || (t.status !== "completed" && t.status !== "idle")) continue;
@@ -603,6 +693,7 @@ export class Orchestrator {
     existing: TrackedSession,
     pr: { headRefName: string; baseRefName: string; headSha: string; prTitle?: string; prUrl: string },
     snapshots: EnvironmentSnapshot[],
+    trackedStatesByEnv: Map<string, Map<string, TrackedThreadState> | null>,
   ): Promise<DispatchOutcome | null> {
     if (!this.config.reuseSessionPerPr && job.kind === "triggers") return null;
     const env = this.environmentsByName.get(existing.environment);
@@ -613,6 +704,17 @@ export class Orchestrator {
     }
     if (!snap.health.reachable) {
       return { kind: "deferred", delayMs: 5 * 60_000, reason: `${env.name} unreachable` };
+    }
+
+    const trackedState = trackedStatesByEnv.get(env.name)?.get(existing.threadId);
+    if (
+      !this.config.dryRun &&
+      trackedState &&
+      !trackedState.archived &&
+      !BUSY_THREAD_STATUSES.has(trackedState.status) &&
+      !this.hasSlot(snap)
+    ) {
+      return { kind: "no-capacity" };
     }
 
     const thread = this.config.dryRun ? null : await env.t3.showThread(existing.threadId);

@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { applyResolvedMergeability, parseGraphqlPrNode } from "../src/github.ts";
+import { ExecError } from "../src/exec.ts";
+import {
+  GhCliGitHubClient,
+  applyResolvedMergeability,
+  isTransientGitHubError,
+  parseGraphqlPrNode,
+} from "../src/github.ts";
 import type { PrSnapshot } from "../src/types.ts";
 
 describe("parseGraphqlPrNode", () => {
@@ -101,5 +107,76 @@ describe("applyResolvedMergeability", () => {
     expect(headMoved.mergeStateStatus).toBe("UNKNOWN");
     expect(baseMoved.mergeable).toBe("UNKNOWN");
     expect(baseMoved.mergeStateStatus).toBe("UNKNOWN");
+  });
+});
+
+describe("GhCliGitHubClient retries and caching", () => {
+  test("retries transient HTTP 502 and timeout errors but does not retry missing executable errors", async () => {
+    expect(isTransientGitHubError(new ExecError(["gh"], 1, "", "gh: HTTP 502"))).toBe(true);
+    expect(isTransientGitHubError(new ExecError(["gh"], 124, "", "Command timed out"))).toBe(true);
+    expect(isTransientGitHubError(new Error('Executable not found in $PATH: "gh"'))).toBe(false);
+
+    let attempts = 0;
+    const client = new GhCliGitHubClient({
+      retryDelaysMs: [0, 0],
+      exec: async () => {
+        attempts++;
+        if (attempts < 3) {
+          throw new ExecError(["gh", "api", "user"], 1, "", "gh: HTTP 502");
+        }
+        return { exitCode: 0, stdout: "octocat\n", stderr: "" };
+      },
+    });
+    expect(await client.resolveCurrentUser()).toBe("octocat");
+    expect(attempts).toBe(3);
+
+    let fatalAttempts = 0;
+    const brokenClient = new GhCliGitHubClient({
+      retryDelaysMs: [0, 0],
+      exec: async () => {
+        fatalAttempts++;
+        throw new Error('Executable not found in $PATH: "gh"');
+      },
+    });
+    await expect(brokenClient.resolveCurrentUser()).rejects.toThrow("Executable not found");
+    expect(fatalAttempts).toBe(1);
+  });
+
+  test("caches and deduplicates findOpenPrsByCommit lookups for the same commit", async () => {
+    let calls = 0;
+    const client = new GhCliGitHubClient({
+      retryDelaysMs: [],
+      exec: async () => {
+        calls++;
+        await Bun.sleep(10);
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify([
+            {
+              number: 42,
+              state: "open",
+              title: "My PR",
+              html_url: "https://github.com/acme/widgets/pull/42",
+              draft: false,
+              user: { login: "octocat" },
+              head: { ref: "feat/a", sha: "deadbeef" },
+              base: { ref: "main" },
+            },
+          ]),
+          stderr: "",
+        };
+      },
+    });
+
+    const [a, b] = await Promise.all([
+      client.findOpenPrsByCommit("acme/widgets", "deadbeef", "octocat"),
+      client.findOpenPrsByCommit("acme/widgets", "deadbeef", "octocat"),
+    ]);
+    const c = await client.findOpenPrsByCommit("acme/widgets", "deadbeef", "octocat");
+
+    expect(calls).toBe(1);
+    expect(a).toHaveLength(1);
+    expect(b[0]!.number).toBe(42);
+    expect(c[0]!.number).toBe(42);
   });
 });

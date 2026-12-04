@@ -731,4 +731,112 @@ describe("Orchestrator", () => {
     orchestrator.stop();
     state.close();
   });
+
+  test("skips GitHub PR fetches when all environments are at capacity and no job has a busy session", async () => {
+    const state = new StateStore(":memory:");
+    const env = makeEnv("alpha", { maxSessions: 1 });
+    env.extraRunning = ["other-user-thread"];
+    let fetchCalls = 0;
+    const github: GitHubClient = {
+      ...makeGithub([], new Map()),
+      async fetchPullRequest(_repo, number) {
+        fetchCalls++;
+        return livePr(number);
+      },
+    };
+    const orchestrator = new Orchestrator(makeConfig(), state, github, [env]);
+
+    queue(orchestrator, trigger(701));
+    queue(orchestrator, trigger(702));
+    const tick = await orchestrator.runSchedulerTick();
+    expect(tick.dispatched).toBe(0);
+    expect(fetchCalls).toBe(0);
+    expect(state.listJobs()).toHaveLength(2);
+
+    orchestrator.stop();
+    state.close();
+  });
+
+  test("uses fast listThreadStates/findThreadsForPr without calling listThreads, skips settled failures, and logs exhaustion once", async () => {
+    const state = new StateStore(":memory:");
+    const env = makeEnv("alpha", { maxSessions: 3 });
+    let listThreadsCalls = 0;
+    env.t3.listThreads = async () => {
+      listThreadsCalls++;
+      return [];
+    };
+
+    const threadStates = new Map([
+      ["t-settled", { threadId: "t-settled", status: "failed", archived: false, settled: true }],
+      ["t-unsettled", { threadId: "t-unsettled", status: "failed", archived: false, settled: false }],
+    ]);
+    env.listThreadStates = async () => threadStates;
+    env.findThreadsForPr = async () => [];
+
+    const now = new Date().toISOString();
+    state.upsertSession({
+      prKey: `${REPO}#801`,
+      repo: REPO,
+      prNumber: 801,
+      prUrl: `https://github.com/${REPO}/pull/801`,
+      headRefName: "b-801",
+      baseRefName: "main",
+      headSha: "s-801",
+      mode: "full-stop",
+      threadId: "t-settled",
+      threadLink: null,
+      projectPath: "/repos/alpha/widgets",
+      worktreePath: "/t3/worktrees/t-settled",
+      worktreeBranch: "b-801",
+      modelProfile: "opus",
+      environment: "alpha",
+      status: "active",
+      createdAt: now,
+      updatedAt: now,
+      lastDispatchedAt: now,
+      cleanedUpAt: null,
+    });
+    state.upsertSession({
+      prKey: `${REPO}#802`,
+      repo: REPO,
+      prNumber: 802,
+      prUrl: `https://github.com/${REPO}/pull/802`,
+      headRefName: "b-802",
+      baseRefName: "main",
+      headSha: "s-802",
+      mode: "full-stop",
+      threadId: "t-unsettled",
+      threadLink: null,
+      projectPath: "/repos/alpha/widgets",
+      worktreePath: "/t3/worktrees/t-unsettled",
+      worktreeBranch: "b-802",
+      modelProfile: "opus",
+      environment: "alpha",
+      status: "active",
+      createdAt: now,
+      updatedAt: now,
+      lastDispatchedAt: now,
+      cleanedUpAt: null,
+    });
+    state.setMeta(`resume_attempts:${REPO}#802:t-unsettled`, "3");
+
+    const orchestrator = new Orchestrator(makeConfig(), state, makeGithub([], new Map()), [env]);
+
+    await orchestrator.runSchedulerTick();
+    expect(listThreadsCalls).toBe(0);
+    expect(state.getJob(`${REPO}#801`)).toBeNull();
+    expect(state.getJob(`${REPO}#802`)).toBeNull();
+    expect(state.getMeta(`resume_exhausted:${REPO}#802:t-unsettled`)).toBe("1");
+
+    const status = orchestrator.getStatus() as { environments: Array<Record<string, unknown>> };
+    expect(status.environments[0]!.threads).toBeUndefined();
+
+    const session802 = state.getActiveSession(`${REPO}#802`)!;
+    orchestrator.enqueueResume(session802, "manual requeue", 0, true);
+    expect(state.getJob(`${REPO}#802`)?.kind).toBe("resume");
+    expect(state.getMeta(`resume_exhausted:${REPO}#802:t-unsettled`)).toBe("0");
+
+    orchestrator.stop();
+    state.close();
+  });
 });
