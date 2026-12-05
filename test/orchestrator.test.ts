@@ -241,6 +241,91 @@ describe("Orchestrator", () => {
     state.close();
   });
 
+  for (const closed of [
+    { state: "CLOSED" as const, merged: false },
+    { state: "MERGED" as const, merged: true },
+  ]) {
+    test(`drops a queued trigger without messaging the thread once the PR is ${closed.state}`, async () => {
+      const state = new StateStore(":memory:");
+      const env = makeEnv("alpha");
+      const now = new Date().toISOString();
+      state.upsertSession({
+        prKey: `${REPO}#900`,
+        repo: REPO,
+        prNumber: 900,
+        prUrl: `https://github.com/${REPO}/pull/900`,
+        headRefName: "branch-900",
+        baseRefName: "main",
+        headSha: "sha-900",
+        mode: "full-stop",
+        threadId: "t-900",
+        threadLink: null,
+        projectPath: "/repos/alpha/widgets",
+        worktreePath: "/t3/worktrees/t-900",
+        worktreeBranch: "branch-900",
+        modelProfile: "opus",
+        environment: "alpha",
+        status: "active",
+        createdAt: now,
+        updatedAt: now,
+        lastDispatchedAt: now,
+        cleanedUpAt: null,
+      });
+      const live = new Map([[900, livePr(900, closed)]]);
+      const orchestrator = new Orchestrator(makeConfig(), state, makeGithub([], live), [env]);
+
+      queue(orchestrator, trigger(900));
+      await orchestrator.runSchedulerTick();
+
+      expect(env.sent).toHaveLength(0);
+      expect(env.started).toHaveLength(0);
+      expect(state.listJobs()).toHaveLength(0);
+      orchestrator.stop();
+      state.close();
+    });
+  }
+
+  test("a reported failing check stays quiet across polls while a newly failing check still dispatches", async () => {
+    const state = new StateStore(":memory:");
+    const env = makeEnv("alpha");
+    const snapshot = (checks: string[]): PrSnapshot => ({
+      repo: REPO,
+      number: 41,
+      title: "PR 41",
+      url: `https://github.com/${REPO}/pull/41`,
+      state: "OPEN",
+      isDraft: false,
+      merged: false,
+      headRefName: "branch-41",
+      headSha: "sha-41",
+      headCommitCommittedAt: "2026-11-30T10:00:00Z",
+      baseRefName: "main",
+      author: "octocat",
+      failingChecks: checks.map((name) => ({ name, conclusion: "failure" })),
+      unresolvedThreads: [],
+      reviews: [],
+      issueComments: [],
+      mergeQueueEntry: null,
+      mergeQueueTimeline: [],
+    });
+    const openPrs = [snapshot(["Check"])];
+    const live = new Map([[41, livePr(41)]]);
+    const orchestrator = new Orchestrator(makeConfig(), state, makeGithub(openPrs, live), [env]);
+
+    expect((await orchestrator.runPollCycle()).sessionsDispatched).toBe(1);
+    const threadId = state.getActiveSession(`${REPO}#41`)!.threadId;
+    env.threadStatus.set(threadId, "completed");
+
+    expect((await orchestrator.runPollCycle()).triggersFound).toBe(0);
+    expect(env.sent).toHaveLength(0);
+
+    openPrs[0] = snapshot(["Check", "Integration"]);
+    expect((await orchestrator.runPollCycle()).triggersFound).toBe(1);
+    expect(state.listJobs().flatMap((j) => j.triggers.map((t) => t.dedupeKey))).toEqual(["ci:sha-41:Integration"]);
+    orchestrator.stop();
+    state.close();
+  });
+
   test("re-polling does not re-count triggers already waiting in the queue", async () => {
     const state = new StateStore(":memory:");
     const env = makeEnv("alpha");

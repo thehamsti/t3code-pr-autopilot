@@ -362,6 +362,98 @@ describe("classifyWebhookEvent", () => {
     expect(res.triggers[0]!.mode).toBe("full-stop");
   });
 
+  const failedCheckRun = (name: string, headSha = "abc1234567890") =>
+    classifyWebhookEvent(
+      "check_run",
+      {
+        action: "completed",
+        repository: { full_name: "acme/widgets" },
+        check_run: {
+          name,
+          conclusion: "failure",
+          head_sha: headSha,
+          html_url: "https://github.com/acme/widgets/runs/1",
+          check_suite: { head_branch: "fix/mq", head_sha: headSha, pull_requests: [{ number: 796 }] },
+          pull_requests: [{ number: 796 }],
+        },
+      },
+      makeConfig(),
+      fakeGithub(),
+    );
+
+  test("webhook and poll report the same failing check on a commit under one key", async () => {
+    const status = await classifyWebhookEvent(
+      "status",
+      { repository: { full_name: "acme/widgets" }, state: "failure", sha: "abc1234567890", context: "ci/external", branches: [] },
+      makeConfig(),
+      { ...fakeGithub(), async findOpenPrsByCommit() { return [(await fakeGithub().fetchPullRequest("acme/widgets", 796))!]; } },
+    );
+    const polled = classifySnapshot(
+      makeSnapshot({
+        failingChecks: [
+          { name: "Check", conclusion: "failure" },
+          { name: "ci/external", conclusion: "failure" },
+        ],
+      }),
+      makeConfig(),
+    )
+      .filter((t) => t.kind === "ci_failure")
+      .map((t) => t.dedupeKey)
+      .sort();
+
+    const webhookKeys = [...(await failedCheckRun("Check")).triggers, ...status.triggers].map((t) => t.dedupeKey).sort();
+    expect(webhookKeys).toEqual(["ci:abc1234567890:Check", "ci:abc1234567890:ci/external"]);
+    expect(polled).toEqual(webhookKeys);
+  });
+
+  test("a different check failing later on the same commit gets its own key", async () => {
+    const [first] = (await failedCheckRun("Check")).triggers;
+    const [late] = (await failedCheckRun("Integration")).triggers;
+    expect(first!.dedupeKey).not.toBe(late!.dedupeKey);
+  });
+
+  test("poll keeps same-named failing checks from different workflows apart", () => {
+    const keys = classifySnapshot(
+      makeSnapshot({
+        failingChecks: [
+          { name: "Test", conclusion: "failure", workflowName: "CI" },
+          { name: "Test", conclusion: "failure", workflowName: "Nightly" },
+          { name: "Lint", conclusion: "failure", workflowName: "CI" },
+        ],
+      }),
+      makeConfig(),
+    )
+      .filter((t) => t.kind === "ci_failure")
+      .map((t) => t.dedupeKey);
+    expect(keys).toEqual(["ci:abc1234567890:CI/Test", "ci:abc1234567890:Nightly/Test", "ci:abc1234567890:Lint"]);
+  });
+
+  test("a CI failure for a commit that is no longer the PR head is ignored", async () => {
+    expect((await failedCheckRun("Check", "0ldc0mm1t")).triggers).toEqual([]);
+  });
+
+  test("a merge_group workflow failure on the merge group commit still reaches the PR", async () => {
+    const res = await classifyWebhookEvent(
+      "workflow_run",
+      {
+        action: "completed",
+        repository: { full_name: "acme/widgets" },
+        workflow_run: {
+          name: "CI",
+          event: "merge_group",
+          conclusion: "failure",
+          head_branch: "unparseable-queue-ref",
+          head_sha: "mergegroupsha",
+          html_url: "https://github.com/acme/widgets/actions/runs/56",
+          pull_requests: [{ number: 796 }],
+        },
+      },
+      makeConfig(),
+      fakeGithub(),
+    );
+    expect(res.triggers.map((t) => t.kind)).toEqual(["merge_queue_failure"]);
+  });
+
   test("handles pull_request_review_comment from another user -> full-stop", async () => {
     const res = await classifyWebhookEvent(
       "pull_request_review_comment",

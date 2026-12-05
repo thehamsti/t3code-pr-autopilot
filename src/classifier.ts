@@ -16,6 +16,10 @@ const NON_FAILURE_MQ_REASONS = new Set([
   "pull_request_converted_to_draft",
 ]);
 
+export function ciCheckDedupeKey(headSha: string, checkName: string): string {
+  return `ci:${headSha}:${checkName}`;
+}
+
 const MERGE_CONFLICT_PR_ACTIONS = new Set([
   "opened",
   "reopened",
@@ -214,10 +218,15 @@ export function classifySnapshot(pr: PrSnapshot, config: AppConfig): TriggerEven
   }
 
   // 3. Normal PR failing CI checks on head commit
-  if (pr.failingChecks.length > 0) {
-    const sortedNames = pr.failingChecks.map((c) => c.name).sort();
+  const failingNameCounts = new Map<string, number>();
+  for (const check of pr.failingChecks) {
+    failingNameCounts.set(check.name, (failingNameCounts.get(check.name) ?? 0) + 1);
+  }
+  for (const [index, check] of pr.failingChecks.entries()) {
+    const checkIdentity =
+      failingNameCounts.get(check.name)! > 1 ? `${check.workflowName ?? `#${index}`}/${check.name}` : check.name;
     triggers.push({
-      dedupeKey: `ci:${pr.headSha}:${sortedNames.join(",")}`,
+      dedupeKey: ciCheckDedupeKey(pr.headSha, checkIdentity),
       kind: "ci_failure",
       mode: "full-stop",
       repo: pr.repo,
@@ -228,14 +237,9 @@ export function classifySnapshot(pr: PrSnapshot, config: AppConfig): TriggerEven
       headSha: pr.headSha,
       baseRefName: pr.baseRefName,
       source: "poll",
-      summary: `Failing CI on ${pr.headSha.slice(0, 7)}: ${sortedNames.join(", ")}`,
-      details: pr.failingChecks
-        .map(
-          (c) =>
-            `- ${c.workflowName ? `[${c.workflowName}] ` : ""}${c.name}: ${c.conclusion}${c.detailsUrl ? ` (${c.detailsUrl})` : ""}`,
-        )
-        .join("\n"),
-      url: pr.failingChecks[0]?.detailsUrl ?? pr.url,
+      summary: `Failing CI on ${pr.headSha.slice(0, 7)}: ${check.name}`,
+      details: `- ${check.workflowName ? `[${check.workflowName}] ` : ""}${check.name}: ${check.conclusion}${check.detailsUrl ? ` (${check.detailsUrl})` : ""}`,
+      url: check.detailsUrl ?? pr.url,
       occurredAt: new Date().toISOString(),
     });
   }
@@ -658,6 +662,7 @@ export async function classifyWebhookEvent(
     const isMq = isMergeQueueBranch(headBranch);
     const matchedPrs = await resolveTargetPrsFromCiPayload({
       repo,
+      isMergeQueue: isMq,
       headBranch,
       headSha,
       payloadPrs: cr.pull_requests ?? cr.check_suite?.pull_requests ?? [],
@@ -669,7 +674,7 @@ export async function classifyWebhookEvent(
       triggers.push({
         dedupeKey: isMq
           ? `mq-check:${headSha ?? pr.headSha}:${cr.name}`
-          : `ci:${pr.headSha}:${cr.name}`,
+          : ciCheckDedupeKey(pr.headSha, cr.name),
         kind: isMq ? "merge_queue_failure" : "ci_failure",
         mode: isMq ? "full-send" : "full-stop",
         repo,
@@ -700,6 +705,7 @@ export async function classifyWebhookEvent(
     const isMq = wf.event === "merge_group" || isMergeQueueBranch(headBranch);
     const matchedPrs = await resolveTargetPrsFromCiPayload({
       repo,
+      isMergeQueue: isMq,
       headBranch,
       headSha,
       payloadPrs: wf.pull_requests ?? [],
@@ -742,6 +748,7 @@ export async function classifyWebhookEvent(
     const isMq = isMergeQueueBranch(headBranch);
     const matchedPrs = await resolveTargetPrsFromCiPayload({
       repo,
+      isMergeQueue: isMq,
       headBranch,
       headSha,
       payloadPrs: cs.pull_requests ?? [],
@@ -788,6 +795,7 @@ export async function classifyWebhookEvent(
 
     const matchedPrs = await resolveTargetPrsFromCiPayload({
       repo,
+      isMergeQueue: isMq,
       headBranch: mqBranch,
       headSha: sha,
       payloadPrs: [],
@@ -800,7 +808,7 @@ export async function classifyWebhookEvent(
       triggers.push({
         dedupeKey: isMq
           ? `mq-status:${sha}:${context}`
-          : `ci-status:${pr.headSha}:${context}`,
+          : ciCheckDedupeKey(pr.headSha, context),
         kind: isMq ? "merge_queue_failure" : "ci_failure",
         mode: isMq ? "full-send" : "full-stop",
         repo,
@@ -827,13 +835,14 @@ export async function classifyWebhookEvent(
 
 async function resolveTargetPrsFromCiPayload(opts: {
   repo: string;
+  isMergeQueue: boolean;
   headBranch?: string;
   headSha?: string;
   payloadPrs: any[];
   config: AppConfig;
   github: Pick<GitHubClient, "fetchPullRequest" | "findOpenPrsByCommit">;
 }): Promise<PrBasicInfo[]> {
-  const { repo, headBranch, headSha, payloadPrs, config, github } = opts;
+  const { repo, isMergeQueue, headBranch, headSha, payloadPrs, config, github } = opts;
   const candidateNumbers = new Set<number>();
 
   // First check merge queue ref pattern
@@ -854,7 +863,8 @@ async function resolveTargetPrsFromCiPayload(opts: {
         pr &&
         pr.state === "OPEN" &&
         isUsersPr(pr.author, config) &&
-        (!pr.isDraft || config.includeDrafts)
+        (!pr.isDraft || config.includeDrafts) &&
+        (isMergeQueue || !headSha || pr.headSha === headSha)
       ) {
         resolved.push(pr);
       }
@@ -864,7 +874,9 @@ async function resolveTargetPrsFromCiPayload(opts: {
 
   if (headSha && config.githubUser) {
     const found = await github.findOpenPrsByCommit(repo, headSha, config.githubUser);
-    return found.filter((pr) => !pr.isDraft || config.includeDrafts);
+    return found.filter(
+      (pr) => (!pr.isDraft || config.includeDrafts) && (isMergeQueue || pr.headSha === headSha),
+    );
   }
 
   return [];
