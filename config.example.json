@@ -8,6 +8,7 @@
   "includeDrafts": false,
   "includeRepos": [],
   "excludeRepos": [],
+  "ignorePrs": [],
   "ignoreAuthors": [
     "github-actions",
     "dependabot",

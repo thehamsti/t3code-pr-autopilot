@@ -1,12 +1,13 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join, resolve } from "node:path";
-import type {
-  AppConfig,
-  EnvironmentConfig,
-  ModelProfile,
-  ModelSelectionStrategy,
-  SessionCleanupMode,
+import {
+  type AppConfig,
+  type EnvironmentConfig,
+  type ModelProfile,
+  type ModelSelectionStrategy,
+  type SessionCleanupMode,
+  normalizeIgnorePrEntry,
 } from "./types.ts";
 
 export const DEFAULT_MODELS: ModelProfile[] = [
@@ -68,6 +69,7 @@ export function getDefaultConfig(): AppConfig {
     includeDrafts: false,
     includeRepos: [],
     excludeRepos: [],
+    ignorePrs: [],
     ignoreAuthors: [
       "github-actions",
       "dependabot",
@@ -182,6 +184,8 @@ export function loadConfig(opts: LoadConfigOptions = {}): AppConfig {
   if (includeRepos !== undefined) config.includeRepos = includeRepos;
   const excludeRepos = parseCsv(env.EXCLUDE_REPOS);
   if (excludeRepos !== undefined) config.excludeRepos = excludeRepos;
+  const ignorePrs = parseCsv(env.IGNORE_PRS);
+  if (ignorePrs !== undefined) config.ignorePrs = ignorePrs;
   const ignoreAuthors = parseCsv(env.IGNORE_AUTHORS);
   if (ignoreAuthors !== undefined) config.ignoreAuthors = ignoreAuthors;
   if (env.MODEL_SELECTION_STRATEGY) {
@@ -215,6 +219,7 @@ export function loadConfig(opts: LoadConfigOptions = {}): AppConfig {
   config.environments = config.environments.map(normalizeEnvironment);
   config.includeRepos = config.includeRepos.map((r) => r.toLowerCase());
   config.excludeRepos = config.excludeRepos.map((r) => r.toLowerCase());
+  config.ignorePrs = config.ignorePrs.map(normalizeIgnorePrEntry).filter(Boolean);
   config.ignoreAuthors = config.ignoreAuthors.map((a) => a.toLowerCase());
 
   if (!Array.isArray(config.models) || config.models.length === 0) {

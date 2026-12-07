@@ -3,6 +3,7 @@ import {
   classifySnapshot,
   classifyWebhookEvent,
   hasMergeConflict,
+  isPrIgnored,
   parseMergeQueuePrNumber,
 } from "../src/classifier.ts";
 import { getDefaultConfig } from "../src/config.ts";
@@ -711,5 +712,168 @@ describe("classifyWebhookEvent", () => {
     expect(res.triggers).toHaveLength(1);
     expect(res.triggers[0]!.kind).toBe("merge_conflict");
     expect(res.triggers[0]!.dedupeKey).toBe("merge-conflict:sha-retry:main");
+  });
+
+  test("ignorePrs skips review, CI, and merge-queue triggers while still allowing closed cleanup", async () => {
+    let fetchCalls = 0;
+    const github: Pick<GitHubClient, "fetchPullRequest" | "findOpenPrsByCommit"> = {
+      async fetchPullRequest() {
+        fetchCalls++;
+        return null;
+      },
+      async findOpenPrsByCommit() {
+        return [
+          {
+            repo: "k16-solutions/k16-marketing",
+            number: 193,
+            title: "Ignored PR",
+            url: "https://github.com/k16-solutions/k16-marketing/pull/193",
+            state: "OPEN",
+            isDraft: false,
+            merged: false,
+            headRefName: "feat/x",
+            headSha: "sha-193",
+            baseRefName: "main",
+            author: "octocat",
+          },
+        ];
+      },
+    };
+    const config = makeConfig({ ignorePrs: ["k16-solutions/k16-marketing#193"] });
+
+    const commentRes = await classifyWebhookEvent(
+      "pull_request_review_comment",
+      {
+        action: "created",
+        repository: { full_name: "k16-solutions/k16-marketing" },
+        pull_request: {
+          number: 193,
+          state: "open",
+          draft: false,
+          html_url: "https://github.com/k16-solutions/k16-marketing/pull/193",
+          user: { login: "octocat" },
+        },
+        comment: {
+          id: 99,
+          user: { login: "reviewer" },
+          body: "Please change this",
+          path: "src/a.ts",
+          line: 1,
+        },
+      },
+      config,
+      github,
+    );
+    expect(commentRes.triggers).toEqual([]);
+
+    const checkRes = await classifyWebhookEvent(
+      "check_run",
+      {
+        action: "completed",
+        repository: { full_name: "k16-solutions/k16-marketing" },
+        check_run: {
+          name: "lint",
+          conclusion: "failure",
+          head_sha: "sha-193",
+          pull_requests: [{ number: 193 }],
+        },
+      },
+      config,
+      github,
+    );
+    expect(checkRes.triggers).toEqual([]);
+    expect(fetchCalls).toBe(0);
+
+    const statusRes = await classifyWebhookEvent(
+      "status",
+      {
+        state: "failure",
+        sha: "sha-193",
+        context: "ci/test",
+        repository: { full_name: "k16-solutions/k16-marketing" },
+      },
+      config,
+      github,
+    );
+    expect(statusRes.triggers).toEqual([]);
+
+    const closedRes = await classifyWebhookEvent(
+      "pull_request",
+      {
+        action: "closed",
+        repository: { full_name: "k16-solutions/k16-marketing" },
+        pull_request: {
+          number: 193,
+          merged: true,
+          html_url: "https://github.com/k16-solutions/k16-marketing/pull/193",
+          user: { login: "octocat" },
+          head: { ref: "feat/x" },
+        },
+      },
+      config,
+      github,
+    );
+    expect(closedRes.triggers).toEqual([]);
+    expect(closedRes.closedPrs).toHaveLength(1);
+    expect(closedRes.closedPrs[0]!.prNumber).toBe(193);
+  });
+});
+
+describe("isPrIgnored", () => {
+  test("matches owner/repo#num, repo#num, and GitHub PR URLs case-insensitively", () => {
+    expect(
+      isPrIgnored(
+        "k16-solutions/k16-marketing",
+        193,
+        makeConfig({ ignorePrs: ["K16-Solutions/k16-marketing#193"] }),
+      ),
+    ).toBe(true);
+    expect(
+      isPrIgnored(
+        "k16-solutions/k16-marketing",
+        193,
+        makeConfig({ ignorePrs: ["k16-marketing#193"] }),
+      ),
+    ).toBe(true);
+    expect(
+      isPrIgnored(
+        "k16-solutions/k16-marketing",
+        193,
+        makeConfig({
+          ignorePrs: ["https://github.com/k16-solutions/k16-marketing/pull/193/files"],
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      isPrIgnored(
+        "other-org/k16-marketing",
+        193,
+        makeConfig({ ignorePrs: ["k16-solutions/k16-marketing#193"] }),
+      ),
+    ).toBe(false);
+    expect(
+      isPrIgnored(
+        "k16-solutions/k16-marketing",
+        194,
+        makeConfig({ ignorePrs: ["k16-marketing#193"] }),
+      ),
+    ).toBe(false);
+  });
+
+  test("classifySnapshot skips ignored PRs while allowing sibling PRs", () => {
+    const config = makeConfig({ ignorePrs: ["k16-solutions/k16-marketing#193"] });
+    const ignoredPr = makeSnapshot({
+      repo: "k16-solutions/k16-marketing",
+      number: 193,
+      failingChecks: [{ name: "test", conclusion: "failure" }],
+    });
+    const allowedPr = makeSnapshot({
+      repo: "k16-solutions/k16-marketing",
+      number: 194,
+      failingChecks: [{ name: "test", conclusion: "failure" }],
+    });
+
+    expect(classifySnapshot(ignoredPr, config)).toEqual([]);
+    expect(classifySnapshot(allowedPr, config)).toHaveLength(1);
   });
 });

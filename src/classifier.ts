@@ -1,5 +1,12 @@
 import type { GitHubClient, PrBasicInfo } from "./github.ts";
-import type { AppConfig, PrClosedEvent, PrSnapshot, TriggerEvent } from "./types.ts";
+import {
+  type AppConfig,
+  type PrClosedEvent,
+  type PrSnapshot,
+  type TriggerEvent,
+  makePrKey,
+  normalizeIgnorePrEntry,
+} from "./types.ts";
 
 const FAILURE_CONCLUSIONS = new Set([
   "failure",
@@ -86,6 +93,25 @@ export function isRepoAllowed(repo: string, config: AppConfig): boolean {
   return true;
 }
 
+export function isPrIgnored(
+  repo: string,
+  prNumber: number,
+  config: Pick<AppConfig, "ignorePrs">,
+): boolean {
+  if (config.ignorePrs.length === 0) return false;
+  const fullKey = makePrKey(repo, prNumber);
+  const slashIdx = repo.indexOf("/");
+  const shortRepo = slashIdx >= 0 ? repo.slice(slashIdx + 1).toLowerCase() : repo.toLowerCase();
+  const shortKey = `${shortRepo}#${prNumber}`;
+  for (const entry of config.ignorePrs) {
+    const normalized = normalizeIgnorePrEntry(entry);
+    if (normalized === fullKey || normalized === shortKey) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function shouldIgnoreComment(
   author: string | undefined,
   body: string | undefined,
@@ -126,6 +152,7 @@ export function classifySnapshot(pr: PrSnapshot, config: AppConfig): TriggerEven
   if (pr.state !== "OPEN") return [];
   if (pr.isDraft && !config.includeDrafts) return [];
   if (!isRepoAllowed(pr.repo, config)) return [];
+  if (isPrIgnored(pr.repo, pr.number, config)) return [];
   if (
     config.githubUser &&
     pr.author.toLowerCase() !== config.githubUser.toLowerCase()
@@ -418,6 +445,10 @@ export async function classifyWebhookEvent(
       return { triggers, closedPrs };
     }
 
+    if (isPrIgnored(repo, pr.number, config)) {
+      return { triggers, closedPrs };
+    }
+
     if (payload.action === "dequeued") {
       if (pr.draft && !config.includeDrafts) return { triggers, closedPrs };
       const reason = String(payload.reason ?? "");
@@ -514,6 +545,7 @@ export async function classifyWebhookEvent(
     const pr = payload.pull_request;
     const review = payload.review;
     if (!pr || !review || pr.state !== "open") return { triggers, closedPrs };
+    if (isPrIgnored(repo, pr.number, config)) return { triggers, closedPrs };
     if (!isUsersPr(pr.user?.login, config)) return { triggers, closedPrs };
     if (pr.draft && !config.includeDrafts) return { triggers, closedPrs };
     if (shouldIgnoreComment(review.user?.login, review.body, config)) {
@@ -550,6 +582,7 @@ export async function classifyWebhookEvent(
     const pr = payload.pull_request;
     const comment = payload.comment;
     if (!pr || !comment || pr.state !== "open") return { triggers, closedPrs };
+    if (isPrIgnored(repo, pr.number, config)) return { triggers, closedPrs };
     if (!isUsersPr(pr.user?.login, config)) return { triggers, closedPrs };
     if (pr.draft && !config.includeDrafts) return { triggers, closedPrs };
     if (shouldIgnoreComment(comment.user?.login, comment.body, config)) {
@@ -585,6 +618,7 @@ export async function classifyWebhookEvent(
     if (!issue?.pull_request || issue.state !== "open" || !comment) {
       return { triggers, closedPrs };
     }
+    if (isPrIgnored(repo, issue.number, config)) return { triggers, closedPrs };
     if (!isUsersPr(issue.user?.login, config)) return { triggers, closedPrs };
     if (issue.draft && !config.includeDrafts) return { triggers, closedPrs };
     if (shouldIgnoreComment(comment.user?.login, comment.body, config)) {
@@ -625,6 +659,7 @@ export async function classifyWebhookEvent(
 
     const prNum = parseMergeQueuePrNumber(headRef);
     if (!prNum) return { triggers, closedPrs };
+    if (isPrIgnored(repo, prNum, config)) return { triggers, closedPrs };
 
     const prInfo = await github.fetchPullRequest(repo, prNum);
     if (!prInfo || prInfo.state !== "OPEN" || !isUsersPr(prInfo.author, config)) {
@@ -858,6 +893,7 @@ async function resolveTargetPrsFromCiPayload(opts: {
   const resolved: PrBasicInfo[] = [];
   if (candidateNumbers.size > 0) {
     for (const num of candidateNumbers) {
+      if (isPrIgnored(repo, num, config)) continue;
       const pr = await github.fetchPullRequest(repo, num);
       if (
         pr &&
@@ -875,7 +911,10 @@ async function resolveTargetPrsFromCiPayload(opts: {
   if (headSha && config.githubUser) {
     const found = await github.findOpenPrsByCommit(repo, headSha, config.githubUser);
     return found.filter(
-      (pr) => (!pr.isDraft || config.includeDrafts) && (isMergeQueue || pr.headSha === headSha),
+      (pr) =>
+        !isPrIgnored(repo, pr.number, config) &&
+        (!pr.isDraft || config.includeDrafts) &&
+        (isMergeQueue || pr.headSha === headSha),
     );
   }
 

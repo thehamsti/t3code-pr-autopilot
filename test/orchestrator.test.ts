@@ -924,4 +924,107 @@ describe("Orchestrator", () => {
     orchestrator.stop();
     state.close();
   });
+
+  test("drops queued jobs, ignores triggers, and skips auto-resume for ignored PRs", async () => {
+    const env = makeEnv("alpha", { maxSessions: 2 });
+    const state = new StateStore(":memory:");
+    let fetchCalls = 0;
+    const github: GitHubClient = {
+      async resolveCurrentUser() {
+        return "octocat";
+      },
+      async fetchOpenPullRequests() {
+        return [];
+      },
+      async fetchPullRequest() {
+        fetchCalls++;
+        return null;
+      },
+      async findOpenPrsByCommit() {
+        return [];
+      },
+    };
+
+    const now = new Date().toISOString();
+    state.upsertSession({
+      prKey: `${REPO}#193`,
+      repo: REPO,
+      prNumber: 193,
+      prUrl: `https://github.com/${REPO}/pull/193`,
+      headRefName: "b-193",
+      baseRefName: "main",
+      headSha: "s-193",
+      mode: "full-stop",
+      threadId: "t-193",
+      threadLink: null,
+      projectPath: "/repos/alpha/widgets",
+      worktreePath: "/t3/worktrees/t-193",
+      worktreeBranch: "b-193",
+      modelProfile: "opus",
+      environment: "alpha",
+      status: "active",
+      createdAt: now,
+      updatedAt: now,
+      lastDispatchedAt: now,
+      cleanedUpAt: null,
+    });
+    env.threadStatus.set("t-193", "failed");
+
+    state.upsertJob({
+      prKey: `${REPO}#193`,
+      repo: REPO,
+      prNumber: 193,
+      kind: "triggers",
+      mode: "full-stop",
+      triggers: [
+        {
+          dedupeKey: "ci:s-193:test",
+          kind: "ci_failure",
+          mode: "full-stop",
+          repo: REPO,
+          prNumber: 193,
+          prUrl: `https://github.com/${REPO}/pull/193`,
+          source: "poll",
+          summary: "Failing CI",
+          details: "- test: failure",
+          occurredAt: now,
+        },
+      ],
+    });
+
+    const orchestrator = new Orchestrator(
+      makeConfig({ ignorePrs: [`${REPO}#193`] }),
+      state,
+      github,
+      [env],
+    );
+
+    orchestrator.enqueueTrigger(
+      {
+        dedupeKey: "comment:1",
+        kind: "issue_comment",
+        mode: "full-stop",
+        repo: REPO,
+        prNumber: 193,
+        prUrl: `https://github.com/${REPO}/pull/193`,
+        source: "webhook",
+        summary: "Comment",
+        details: "Body",
+        occurredAt: now,
+      },
+      true,
+    );
+    expect(orchestrator.flushPrBatch(`${REPO}#193`)).toBe(false);
+
+    const summary = await orchestrator.runSchedulerTick();
+    expect(summary.dispatched).toBe(0);
+    expect(summary.queued).toBe(0);
+    expect(state.getJob(`${REPO}#193`)).toBeNull();
+    expect(fetchCalls).toBe(0);
+    expect(env.started).toHaveLength(0);
+    expect(env.sent).toHaveLength(0);
+
+    orchestrator.stop();
+    state.close();
+  });
 });

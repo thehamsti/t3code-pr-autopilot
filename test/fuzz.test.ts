@@ -4,6 +4,7 @@ import fc from "fast-check";
 import {
   classifySnapshot,
   isMergeQueueBranch,
+  isPrIgnored,
   isRepoAllowed,
   parseMergeQueuePrNumber,
   shouldIgnoreComment,
@@ -214,6 +215,39 @@ describe("property-based fuzz tests", () => {
             failingChecks: [{ name: checkName, conclusion: "failure" }],
           });
           expect(classifySnapshot(otherAuthorPr, config)).toEqual([]);
+        },
+      ),
+    );
+  });
+
+  test("isPrIgnored matches full, short, and URL entries case-insensitively without throwing", () => {
+    const ownerArb = fc.stringMatching(/^[a-zA-Z0-9_-]{1,15}$/);
+    const nameArb = fc.stringMatching(/^[a-zA-Z0-9._-]{1,15}$/);
+
+    fc.assert(
+      fc.property(
+        ownerArb,
+        nameArb,
+        fc.integer({ min: 1, max: 1_000_000 }),
+        fc.array(fc.string(), { maxLength: 5 }),
+        (owner, name, prNumber, noise) => {
+          const repo = `${owner}/${name}`;
+          expect(
+            isPrIgnored(repo, prNumber, makeConfig({ ignorePrs: [...noise, `${repo.toUpperCase()}#${prNumber}`] })),
+          ).toBe(true);
+          expect(
+            isPrIgnored(repo, prNumber, makeConfig({ ignorePrs: [...noise, `${name.toUpperCase()}#${prNumber}`] })),
+          ).toBe(true);
+          expect(
+            isPrIgnored(
+              repo,
+              prNumber,
+              makeConfig({ ignorePrs: [...noise, `https://github.com/${repo}/pull/${prNumber}`] }),
+            ),
+          ).toBe(true);
+          expect(
+            isPrIgnored(repo, prNumber + 1, makeConfig({ ignorePrs: [`${repo}#${prNumber}`] })),
+          ).toBe(false);
         },
       ),
     );

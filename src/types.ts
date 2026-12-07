@@ -203,6 +203,8 @@ export interface AppConfig {
   includeRepos: string[];
   /** Optional denylist of repos (owner/repo). */
   excludeRepos: string[];
+  /** Optional denylist of specific PRs (owner/repo#123, repo#123, or PR URL). */
+  ignorePrs: string[];
   /** Optional denylist of comment/review authors (case-insensitive) */
   ignoreAuthors: string[];
   /** Optional regex patterns of comments to ignore */
@@ -243,4 +245,19 @@ export interface AppConfig {
 
 export function makePrKey(repo: string, prNumber: number): string {
   return `${repo.toLowerCase()}#${prNumber}`;
+}
+
+export function normalizeIgnorePrEntry(raw: string): string {
+  const trimmed = raw.trim();
+  const urlMatch = trimmed.match(
+    /^https?:\/\/github\.com\/([^/\s#?]+\/[^/\s#?]+)\/pull\/(\d+)(?:[/?#].*)?$/i,
+  );
+  if (urlMatch?.[1] && urlMatch[2]) {
+    return `${urlMatch[1].toLowerCase()}#${Number.parseInt(urlMatch[2], 10)}`;
+  }
+  const refMatch = trimmed.match(/^([^/\s#]+(?:\/[^/\s#]+)?)#(\d+)$/);
+  if (refMatch?.[1] && refMatch[2]) {
+    return `${refMatch[1].toLowerCase()}#${Number.parseInt(refMatch[2], 10)}`;
+  }
+  return trimmed.toLowerCase();
 }

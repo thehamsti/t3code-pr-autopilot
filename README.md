@@ -142,6 +142,7 @@ Config is read from `--config <path>`, `$T3CODE_PR_AUTOPILOT_CONFIG`, `./config.
 | `ignoreAuthors` | common bots | Comment/review authors to ignore (`[bot]` suffix optional) |
 | `ignoreCommentPatterns` | `[]` | Regexes for comment bodies to ignore |
 | `includeRepos` / `excludeRepos` | `[]` | `owner/repo` allow/deny lists |
+| `ignorePrs` | `[]` | Specific PRs to ignore (`owner/repo#123`, `repo#123`, or GitHub PR URL) |
 | `includeDrafts` | `false` | Act on draft PRs |
 | `debounceMs` | `15000` | Coalesce bursts of webhook events per PR |
 | `prCooldownSeconds` | `120` | Minimum gap between follow-ups to an idle session (merge queue escalations skip it) |

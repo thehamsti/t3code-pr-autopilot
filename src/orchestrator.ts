@@ -1,4 +1,4 @@
-import { classifySnapshot, classifyWebhookEvent } from "./classifier.ts";
+import { classifySnapshot, classifyWebhookEvent, isPrIgnored } from "./classifier.ts";
 import type { ExecutionEnvironment, HostHealth, TrackedThreadState } from "./environments.ts";
 import type { GitHubClient } from "./github.ts";
 import { log } from "./logger.ts";
@@ -207,6 +207,7 @@ export class Orchestrator {
   }
 
   enqueueTrigger(trigger: TriggerEvent, immediate = false): void {
+    if (isPrIgnored(trigger.repo, trigger.prNumber, this.config)) return;
     const prKey = makePrKey(trigger.repo, trigger.prNumber);
     if (this.state.hasProcessedTrigger(prKey, trigger.dedupeKey)) return;
 
@@ -358,6 +359,7 @@ export class Orchestrator {
                 state &&
                 !state.archived &&
                 !state.settled &&
+                !isPrIgnored(session.repo, session.prNumber, this.config) &&
                 RESUMABLE_FAILURE_STATUSES.has(state.status) &&
                 !this.state.getJob(session.prKey)
               ) {
@@ -390,6 +392,7 @@ export class Orchestrator {
                 });
               } else if (
                 !skipResume &&
+                !isPrIgnored(session.repo, session.prNumber, this.config) &&
                 status &&
                 RESUMABLE_FAILURE_STATUSES.has(status) &&
                 !this.state.getJob(session.prKey)
@@ -542,6 +545,9 @@ export class Orchestrator {
     snapshots: EnvironmentSnapshot[],
     trackedStatesByEnv: Map<string, Map<string, TrackedThreadState> | null>,
   ): Promise<DispatchOutcome> {
+    if (isPrIgnored(job.repo, job.prNumber, this.config)) {
+      return { kind: "dropped", reason: "PR is ignored" };
+    }
     const livePr = await this.github.fetchPullRequest(job.repo, job.prNumber);
     if (!livePr) return { kind: "deferred", delayMs: 5 * 60_000, reason: "PR metadata unavailable" };
     if (livePr.state !== "OPEN") {
