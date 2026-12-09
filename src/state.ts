@@ -161,6 +161,12 @@ export class StateStore {
         defer_reason TEXT
       );
 
+      CREATE TABLE IF NOT EXISTS review_rerequests (
+        rerequest_key TEXT PRIMARY KEY,
+        pr_key TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
       CREATE INDEX IF NOT EXISTS idx_pr_sessions_status ON pr_sessions(status);
       CREATE INDEX IF NOT EXISTS idx_processed_triggers_created ON processed_triggers(created_at);
       CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_received ON webhook_deliveries(received_at);
@@ -214,6 +220,23 @@ export class StateStore {
       [deliveryId, eventType, new Date().toISOString()],
     );
     return true;
+  }
+
+  hasRerequestedReview(key: string): boolean {
+    return Boolean(
+      this.db
+        .query<{ rerequest_key: string }, [string]>(
+          "SELECT rerequest_key FROM review_rerequests WHERE rerequest_key = ?",
+        )
+        .get(key),
+    );
+  }
+
+  markReviewRerequested(key: string, prKey: string): void {
+    this.db.run(
+      "INSERT OR IGNORE INTO review_rerequests (rerequest_key, pr_key, created_at) VALUES (?, ?, ?)",
+      [key, prKey, new Date().toISOString()],
+    );
   }
 
   hasProcessedTrigger(prKey: string, dedupeKey: string): boolean {
@@ -434,6 +457,7 @@ export class StateStore {
     ).toISOString();
     this.db.run("DELETE FROM webhook_deliveries WHERE received_at < ?", [deliveryCutoff]);
     this.db.run("DELETE FROM processed_triggers WHERE created_at < ?", [triggerCutoff]);
+    this.db.run("DELETE FROM review_rerequests WHERE created_at < ?", [triggerCutoff]);
     this.db.run("PRAGMA wal_checkpoint(PASSIVE);");
   }
 }

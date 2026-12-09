@@ -63,6 +63,7 @@ export interface GitHubClient {
   fetchOpenPullRequests(author: string, opts?: { maxOpenPrs?: number; includeRepos?: string[] }): Promise<PrSnapshot[]>;
   fetchPullRequest(repo: string, prNumber: number): Promise<PrBasicInfo | null>;
   findOpenPrsByCommit(repo: string, sha: string, author: string): Promise<PrBasicInfo[]>;
+  requestReviewers(repo: string, prNumber: number, reviewers: string[]): Promise<void>;
 }
 
 const OPEN_PRS_GRAPHQL = `
@@ -143,6 +144,13 @@ query OpenAuthorPRs($q: String!, $cursor: String) {
             url
             submittedAt
             commit { oid }
+          }
+        }
+        reviewRequests(first: 20) {
+          nodes {
+            requestedReviewer {
+              ... on User { login }
+            }
           }
         }
         comments(last: 15) {
@@ -333,6 +341,10 @@ export function parseGraphqlPrNode(node: any): PrSnapshot | null {
       commitOid: r.commit?.oid ?? undefined,
     }));
 
+  const requestedReviewers: string[] = (node.reviewRequests?.nodes ?? [])
+    .map((r: any) => r?.requestedReviewer?.login)
+    .filter((login: unknown): login is string => typeof login === "string" && login.length > 0);
+
   const issueComments: ReviewCommentInfo[] = (node.comments?.nodes ?? [])
     .filter(Boolean)
     .map((c: any) => ({
@@ -395,6 +407,7 @@ export function parseGraphqlPrNode(node: any): PrSnapshot | null {
     failingChecks,
     unresolvedThreads,
     reviews,
+    requestedReviewers,
     issueComments,
     mergeQueueEntry: mqEntry,
     mergeQueueTimeline,
@@ -603,6 +616,13 @@ export class GhCliGitHubClient implements GitHubClient {
       });
       return null;
     }
+  }
+
+  async requestReviewers(repo: string, prNumber: number, reviewers: string[]): Promise<void> {
+    if (reviewers.length === 0) return;
+    const args = ["api", "-X", "POST", `repos/${repo}/pulls/${prNumber}/requested_reviewers`];
+    for (const reviewer of reviewers) args.push("-f", `reviewers[]=${reviewer}`);
+    await this.runGh(args, { timeoutMs: 15_000 });
   }
 
   async findOpenPrsByCommit(repo: string, sha: string, author: string): Promise<PrBasicInfo[]> {

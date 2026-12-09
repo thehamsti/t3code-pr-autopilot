@@ -150,6 +150,7 @@ Config is read from `--config <path>`, `$T3CODE_PR_AUTOPILOT_CONFIG`, `./config.
 | `sessionCleanupMode` | `archive` | `archive`, `settle`, or `none` |
 | `host` / `port` | `127.0.0.1` / `8797` | Webhook server bind address |
 | `webhookSecret` | `""` | HMAC secret; also `$GITHUB_WEBHOOK_SECRET` |
+| `stalledReviewMinutes` | `0` | Re-request review from a reviewer who requested changes when the PR has moved on with no failing checks or open threads and the reviewer has not reviewed again for this long. Once per reviewer per head commit. Reviewer bots that pause after a round cap resume on a new request. `0` turns it off |
 | `stateDbPath` | `~/.local/state/t3code-pr-autopilot/state.db` | Queue, sessions and dedupe state |
 
 Most scalar keys can also be set through environment variables (`GITHUB_USER`, `POLL_INTERVAL_SECONDS`, `INCLUDE_REPOS`, `DRY_RUN`, ...); see `src/config.ts`.

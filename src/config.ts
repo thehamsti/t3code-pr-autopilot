@@ -106,6 +106,7 @@ export function getDefaultConfig(): AppConfig {
     stateDbPath: join(stateHome, "t3code-pr-autopilot", "state.db"),
     dryRun: false,
     adminToken: "",
+    stalledReviewMinutes: 0,
   };
 }
 
@@ -204,6 +205,8 @@ export function loadConfig(opts: LoadConfigOptions = {}): AppConfig {
   const dryRun = parseBool(env.DRY_RUN);
   if (dryRun !== undefined) config.dryRun = dryRun;
   if (env.ADMIN_TOKEN) config.adminToken = env.ADMIN_TOKEN;
+  const stalledMin = parseIntOpt(env.STALLED_REVIEW_MINUTES);
+  if (stalledMin !== undefined) config.stalledReviewMinutes = stalledMin;
 
   // Explicit CLI overrides win over everything
   if (opts.overrides) {

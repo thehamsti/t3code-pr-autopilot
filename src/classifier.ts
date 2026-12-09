@@ -2,6 +2,7 @@ import type { GitHubClient, PrBasicInfo } from "./github.ts";
 import {
   type AppConfig,
   type PrClosedEvent,
+  type PrReviewInfo,
   type PrSnapshot,
   type TriggerEvent,
   makePrKey,
@@ -397,6 +398,72 @@ export function classifySnapshot(pr: PrSnapshot, config: AppConfig): TriggerEven
   }
 
   return triggers;
+}
+
+export interface StalledReview {
+  reviewer: string;
+  reviewUrl?: string;
+  /** Commit the reviewer requested changes on */
+  reviewedSha?: string;
+  headSha: string;
+  /** When the head commit the reviewer has not seen was committed */
+  headCommittedAt: string;
+}
+
+/**
+ * Reviewers who requested changes and have not come back: the PR has new commits since
+ * their review, CI on the head is not failing, no review threads are open, the PR is not
+ * conflicted or queued, the reviewer has no pending review request, and the head has sat
+ * for `config.stalledReviewMinutes`. Those PRs are waiting on the reviewer, not on this
+ * tool, so nothing else would bring the reviewer back.
+ */
+export function findStalledReviews(
+  pr: PrSnapshot,
+  config: AppConfig,
+  now: number = Date.now(),
+): StalledReview[] {
+  if (config.stalledReviewMinutes <= 0) return [];
+  if (pr.state !== "OPEN") return [];
+  if (pr.isDraft && !config.includeDrafts) return [];
+  if (!isRepoAllowed(pr.repo, config) || isPrIgnored(pr.repo, pr.number, config)) return [];
+  if (config.githubUser && pr.author.toLowerCase() !== config.githubUser.toLowerCase()) return [];
+  if (pr.failingChecks.length > 0 || pr.mergeQueueEntry || hasMergeConflict(pr)) return [];
+  if (pr.unresolvedThreads.some((t) => !t.isOutdated)) return [];
+
+  const headTime = pr.headCommitCommittedAt ? Date.parse(pr.headCommitCommittedAt) : Number.NaN;
+  if (!Number.isFinite(headTime)) return [];
+  if (now - headTime < config.stalledReviewMinutes * 60_000) return [];
+
+  const lastByReviewer = new Map<string, PrReviewInfo>();
+  const lastVerdictByReviewer = new Map<string, PrReviewInfo>();
+  for (const review of pr.reviews) {
+    const key = review.author.toLowerCase();
+    if (key === config.githubUser.toLowerCase()) continue;
+    lastByReviewer.set(key, review);
+    if (review.state === "CHANGES_REQUESTED" || review.state === "APPROVED" || review.state === "DISMISSED") {
+      lastVerdictByReviewer.set(key, review);
+    }
+  }
+
+  const alreadyRequested = new Set((pr.requestedReviewers ?? []).map((r) => r.toLowerCase()));
+  const stalled: StalledReview[] = [];
+  for (const [key, verdict] of lastVerdictByReviewer) {
+    if (verdict.state !== "CHANGES_REQUESTED") continue;
+    if (config.ignoreAuthors.includes(key)) continue;
+    if (alreadyRequested.has(key)) continue;
+    if (verdict.commitOid && verdict.commitOid === pr.headSha) continue;
+    const last = lastByReviewer.get(key);
+    const lastTime = last ? Date.parse(last.submittedAt) : Number.NaN;
+    if (Number.isFinite(lastTime) && lastTime >= headTime) continue;
+    stalled.push({
+      reviewer: verdict.author,
+      reviewUrl: verdict.url,
+      reviewedSha: verdict.commitOid,
+      headSha: pr.headSha,
+      headCommittedAt: pr.headCommitCommittedAt!,
+    });
+  }
+  return stalled;
 }
 
 export interface WebhookClassificationResult {

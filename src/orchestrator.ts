@@ -1,4 +1,4 @@
-import { classifySnapshot, classifyWebhookEvent, isPrIgnored } from "./classifier.ts";
+import { classifySnapshot, classifyWebhookEvent, findStalledReviews, isPrIgnored } from "./classifier.ts";
 import type { ExecutionEnvironment, HostHealth, TrackedThreadState } from "./environments.ts";
 import type { GitHubClient } from "./github.ts";
 import { log } from "./logger.ts";
@@ -16,6 +16,7 @@ import {
   type ActionMode,
   type AppConfig,
   type PrClosedEvent,
+  type PrSnapshot,
   type TrackedSession,
   type TriggerEvent,
   makePrKey,
@@ -118,6 +119,44 @@ export class Orchestrator {
     private readonly environments: ExecutionEnvironment[],
   ) {
     this.environmentsByName = new Map(environments.map((e) => [e.name, e]));
+  }
+
+  /**
+   * Re-request review once per reviewer and head commit when a PR waits on a reviewer who
+   * requested changes. Reviewer bots that pause after a round cap resume on a new request.
+   */
+  private async rerequestStalledReviews(pr: PrSnapshot): Promise<number> {
+    if (this.config.stalledReviewMinutes <= 0) return 0;
+    const prKey = makePrKey(pr.repo, pr.number);
+    if (this.state.getJob(prKey)) return 0;
+    let requested = 0;
+    for (const stalled of findStalledReviews(pr, this.config)) {
+      const key = `stalled-review:${prKey}:${stalled.reviewer.toLowerCase()}@${stalled.headSha}`;
+      if (this.state.hasRerequestedReview(key)) continue;
+      if (this.config.dryRun) {
+        log.info("[DRY RUN] Would re-request stalled review", { pr: prKey, reviewer: stalled.reviewer });
+        continue;
+      }
+      try {
+        await this.github.requestReviewers(pr.repo, pr.number, [stalled.reviewer]);
+      } catch (err) {
+        log.warn("Failed to re-request stalled review", {
+          pr: prKey,
+          reviewer: stalled.reviewer,
+          error: err instanceof Error ? err.message.slice(0, 200) : String(err),
+        });
+        continue;
+      }
+      this.state.markReviewRerequested(key, prKey);
+      log.info("Re-requested stalled review", {
+        pr: prKey,
+        reviewer: stalled.reviewer,
+        reviewedSha: stalled.reviewedSha,
+        headSha: stalled.headSha,
+      });
+      requested++;
+    }
+    return requested;
   }
 
   startPollingLoop(): void {
@@ -1003,6 +1042,12 @@ export class Orchestrator {
       }
       for (const prKey of prKeysToFlush) this.flushPrBatch(prKey);
 
+      let stalledReviewsRerequested = 0;
+      for (const pr of openPrs) {
+        if (prKeysToFlush.has(makePrKey(pr.repo, pr.number))) continue;
+        stalledReviewsRerequested += await this.rerequestStalledReviews(pr);
+      }
+
       for (const session of this.state.listActiveSessions()) {
         if (openPrKeys.has(session.prKey)) continue;
         const livePr = await this.github.fetchPullRequest(session.repo, session.prNumber);
@@ -1030,7 +1075,7 @@ export class Orchestrator {
         sessionsDispatched: tick.dispatched,
         sessionsCleanedUp,
       };
-      log.info("Completed PR reconciliation poll", { ...summary, queued: tick.queued });
+      log.info("Completed PR reconciliation poll", { ...summary, queued: tick.queued, stalledReviewsRerequested });
       return summary;
     } finally {
       this.polling = false;

@@ -168,6 +168,8 @@ export interface PrSnapshot {
     comments: ReviewCommentInfo[];
   }>;
   reviews: PrReviewInfo[];
+  /** Users with a pending review request on the PR */
+  requestedReviewers?: string[];
   issueComments: ReviewCommentInfo[];
   mergeQueueEntry: {
     state: string;
@@ -241,6 +243,12 @@ export interface AppConfig {
   dryRun: boolean;
   /** Optional token for POST /poll endpoint */
   adminToken: string;
+  /**
+   * Re-request review from a reviewer who requested changes when the PR has moved on with no
+   * failing checks or open threads and the reviewer has not reviewed again for this many
+   * minutes. 0 disables it.
+   */
+  stalledReviewMinutes: number;
 }
 
 export function makePrKey(repo: string, prNumber: number): string {

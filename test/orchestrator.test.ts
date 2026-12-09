@@ -132,8 +132,13 @@ function livePr(number: number, overrides: Partial<PrBasicInfo> = {}): PrBasicIn
   };
 }
 
-function makeGithub(openPrs: PrSnapshot[], live: Map<number, PrBasicInfo>): GitHubClient {
+function makeGithub(
+  openPrs: PrSnapshot[],
+  live: Map<number, PrBasicInfo>,
+  requestReviewers: GitHubClient["requestReviewers"] = async () => {},
+): GitHubClient {
   return {
+    requestReviewers,
     async resolveCurrentUser() {
       return "octocat";
     },
@@ -698,6 +703,7 @@ describe("Orchestrator", () => {
     const env = makeEnv("alpha");
     let injected = false;
     const github: GitHubClient = {
+      async requestReviewers() {},
       async resolveCurrentUser() {
         return "octocat";
       },
@@ -757,6 +763,7 @@ describe("Orchestrator", () => {
     const env = makeEnv("alpha");
     let injected = false;
     const github: GitHubClient = {
+      async requestReviewers() {},
       async resolveCurrentUser() {
         return "octocat";
       },
@@ -930,6 +937,7 @@ describe("Orchestrator", () => {
     const state = new StateStore(":memory:");
     let fetchCalls = 0;
     const github: GitHubClient = {
+      async requestReviewers() {},
       async resolveCurrentUser() {
         return "octocat";
       },
@@ -1024,6 +1032,165 @@ describe("Orchestrator", () => {
     expect(env.started).toHaveLength(0);
     expect(env.sent).toHaveLength(0);
 
+    orchestrator.stop();
+    state.close();
+  });
+});
+
+describe("stalled review re-requests", () => {
+  test("re-requests once per reviewer and head, and again after a new push", async () => {
+    const state = new StateStore(":memory:");
+    const env = makeEnv("alpha");
+    const sent: Array<{ repo: string; number: number; reviewers: string[] }> = [];
+    const reviewedAt = new Date(Date.now() - 3 * 3_600_000).toISOString();
+    const pushedAt = new Date(Date.now() - 2 * 3_600_000).toISOString();
+    const snapshot: PrSnapshot = {
+      repo: REPO,
+      number: 50,
+      title: "PR 50",
+      url: `https://github.com/${REPO}/pull/50`,
+      state: "OPEN",
+      isDraft: false,
+      merged: false,
+      headRefName: "branch-50",
+      headSha: "sha-50-b",
+      headCommitCommittedAt: pushedAt,
+      baseRefName: "main",
+      author: "octocat",
+      failingChecks: [],
+      unresolvedThreads: [],
+      reviews: [
+        {
+          id: "rev-50",
+          author: "reviewer",
+          state: "CHANGES_REQUESTED",
+          body: "fix it",
+          submittedAt: reviewedAt,
+          commitOid: "sha-50-a",
+        },
+      ],
+      issueComments: [],
+      mergeQueueEntry: null,
+      mergeQueueTimeline: [],
+    };
+    state.markTriggerProcessed(`${REPO}#50`, "review:rev-50", "pr_review", "poll");
+    const orchestrator = new Orchestrator(
+      makeConfig({ stalledReviewMinutes: 60 }),
+      state,
+      makeGithub([snapshot], new Map(), async (repo, number, reviewers) => {
+        sent.push({ repo, number, reviewers });
+      }),
+      [env],
+    );
+
+    await orchestrator.runPollCycle();
+    await orchestrator.runPollCycle();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toEqual({ repo: REPO, number: 50, reviewers: ["reviewer"] });
+    expect(env.started).toHaveLength(0);
+
+    snapshot.headSha = "sha-50-c";
+    await orchestrator.runPollCycle();
+    expect(sent).toHaveLength(2);
+    orchestrator.stop();
+    state.close();
+  });
+
+  test("retries on the next poll when the request fails", async () => {
+    const state = new StateStore(":memory:");
+    const env = makeEnv("alpha");
+    let ok = false;
+    let calls = 0;
+    const snapshot: PrSnapshot = {
+      repo: REPO,
+      number: 51,
+      title: "PR 51",
+      url: `https://github.com/${REPO}/pull/51`,
+      state: "OPEN",
+      isDraft: false,
+      merged: false,
+      headRefName: "branch-51",
+      headSha: "sha-51-b",
+      headCommitCommittedAt: new Date(Date.now() - 2 * 3_600_000).toISOString(),
+      baseRefName: "main",
+      author: "octocat",
+      failingChecks: [],
+      unresolvedThreads: [],
+      reviews: [
+        {
+          id: "rev-51",
+          author: "reviewer",
+          state: "CHANGES_REQUESTED",
+          body: "fix it",
+          submittedAt: new Date(Date.now() - 3 * 3_600_000).toISOString(),
+          commitOid: "sha-51-a",
+        },
+      ],
+      issueComments: [],
+      mergeQueueEntry: null,
+      mergeQueueTimeline: [],
+    };
+    state.markTriggerProcessed(`${REPO}#51`, "review:rev-51", "pr_review", "poll");
+    const orchestrator = new Orchestrator(
+      makeConfig({ stalledReviewMinutes: 60 }),
+      state,
+      makeGithub([snapshot], new Map(), async () => {
+        calls++;
+        if (!ok) throw new Error("GitHub unavailable");
+      }),
+      [env],
+    );
+    await orchestrator.runPollCycle();
+    ok = true;
+    await orchestrator.runPollCycle();
+    await orchestrator.runPollCycle();
+    expect(calls).toBe(2);
+    orchestrator.stop();
+    state.close();
+  });
+  test("does nothing when stalledReviewMinutes is 0", async () => {
+    const state = new StateStore(":memory:");
+    let calls = 0;
+    const snapshot: PrSnapshot = {
+      repo: REPO,
+      number: 52,
+      title: "PR 52",
+      url: `https://github.com/${REPO}/pull/52`,
+      state: "OPEN",
+      isDraft: false,
+      merged: false,
+      headRefName: "branch-52",
+      headSha: "sha-52-b",
+      headCommitCommittedAt: new Date(Date.now() - 2 * 3_600_000).toISOString(),
+      baseRefName: "main",
+      author: "octocat",
+      failingChecks: [],
+      unresolvedThreads: [],
+      reviews: [
+        {
+          id: "rev-52",
+          author: "reviewer",
+          state: "CHANGES_REQUESTED",
+          body: "fix it",
+          submittedAt: new Date(Date.now() - 3 * 3_600_000).toISOString(),
+          commitOid: "sha-52-a",
+        },
+      ],
+      issueComments: [],
+      mergeQueueEntry: null,
+      mergeQueueTimeline: [],
+    };
+    state.markTriggerProcessed(`${REPO}#52`, "review:rev-52", "pr_review", "poll");
+    const orchestrator = new Orchestrator(
+      makeConfig(),
+      state,
+      makeGithub([snapshot], new Map(), async () => {
+        calls++;
+      }),
+      [makeEnv("alpha")],
+    );
+    await orchestrator.runPollCycle();
+    expect(calls).toBe(0);
     orchestrator.stop();
     state.close();
   });
