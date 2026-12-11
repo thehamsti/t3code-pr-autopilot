@@ -74,6 +74,7 @@ export interface TriggerEvent {
   url?: string;
   author?: string;
   occurredAt: string;
+  failedAt?: string;
 }
 
 export interface PrClosedEvent {
@@ -113,6 +114,7 @@ export interface CheckFailureInfo {
   conclusion: string;
   detailsUrl?: string;
   workflowName?: string;
+  completedAt?: string;
 }
 
 export interface ReviewCommentInfo {

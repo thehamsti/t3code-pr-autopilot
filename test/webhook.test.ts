@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
+import packageJson from "../package.json";
 import { getDefaultConfig } from "../src/config.ts";
 import { StateStore } from "../src/state.ts";
 import { startWebhookServer, verifyGitHubSignature } from "../src/webhook.ts";
@@ -48,6 +49,7 @@ describe("startWebhookServer", () => {
       expect(health.status).toBe(200);
       const healthJson = (await health.json()) as any;
       expect(healthJson.ok).toBe(true);
+      expect(healthJson.version).toBe(packageJson.version);
 
       // 2. Reject bad signature
       const bad = await fetch(`${base}/webhook`, {
@@ -157,7 +159,7 @@ describe("StateStore.pruneOldRecords", () => {
       state.pruneOldRecords(30, 3);
 
       expect(state.recordDeliveryIfNew("d-old", "check_run")).toBe(true);
-      expect(state.hasProcessedTrigger("acme/widgets#1", "ci:sha:test")).toBe(true);
+      expect(state.getTriggerDelivery("acme/widgets#1", "ci:sha:test")).not.toBeNull();
     } finally {
       state.close();
     }

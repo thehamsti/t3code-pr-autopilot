@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setSystemTime, test } from "bun:test";
 import { getDefaultConfig } from "../src/config.ts";
 import type { ExecutionEnvironment, HostHealth } from "../src/environments.ts";
 import type { GitHubClient, PrBasicInfo } from "../src/github.ts";
@@ -20,7 +20,6 @@ interface FakeEnv extends ExecutionEnvironment {
   started: StartThreadParams[];
   sent: Array<{ threadId: string; message: string }>;
   cleaned: TrackedSession[];
-  killed: string[];
   threadStatus: Map<string, string>;
   foreignThreads: ProjectThreadSummary[];
   health: HostHealth;
@@ -37,7 +36,6 @@ function makeEnv(name: string, opts: { maxSessions?: number; repos?: string[] } 
     started: [],
     sent: [],
     cleaned: [],
-    killed: [],
     threadStatus: new Map(),
     foreignThreads: [],
     health: HEALTHY,
@@ -105,10 +103,6 @@ function makeEnv(name: string, opts: { maxSessions?: number; repos?: string[] } 
     },
     async cleanupSession(session) {
       env.cleaned.push(session);
-    },
-    async killWorktreeProcesses(worktreePath) {
-      env.killed.push(worktreePath);
-      return 1;
     },
   };
   (env as { t3: T3Client }).t3 = t3;
@@ -181,6 +175,11 @@ function trigger(prNumber: number, mode: "full-stop" | "full-send" = "full-stop"
     details: "test: failure",
     occurredAt: new Date().toISOString(),
   };
+}
+
+async function waitFor(condition: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition() && Date.now() < deadline) await Bun.sleep(5);
 }
 
 function queue(orchestrator: Orchestrator, t: TriggerEvent): void {
@@ -327,6 +326,236 @@ describe("Orchestrator", () => {
     openPrs[0] = snapshot(["Check", "Integration"]);
     expect((await orchestrator.runPollCycle()).triggersFound).toBe(1);
     expect(state.listJobs().flatMap((j) => j.triggers.map((t) => t.dedupeKey))).toEqual(["ci:sha-41:Integration"]);
+    orchestrator.stop();
+    state.close();
+  });
+
+  test("a CI check that fails again after a rerun on the same commit wakes the thread again, up to a cap", async () => {
+    const state = new StateStore(":memory:");
+    const env = makeEnv("alpha");
+    const start = Date.parse("2026-12-11T16:00:00Z");
+    const failureTime = (attempt: number) => new Date(start + attempt * 60_000).toISOString();
+    const snapshot = (completedAt: string): PrSnapshot => ({
+      repo: REPO,
+      number: 857,
+      title: "PR 857",
+      url: `https://github.com/${REPO}/pull/857`,
+      state: "OPEN",
+      isDraft: false,
+      merged: false,
+      headRefName: "branch-857",
+      headSha: "sha-857",
+      headCommitCommittedAt: "2026-11-30T10:00:00Z",
+      baseRefName: "main",
+      author: "octocat",
+      failingChecks: [{ name: "Tests (API 1/2)", conclusion: "failure", completedAt }],
+      unresolvedThreads: [],
+      reviews: [],
+      issueComments: [],
+      mergeQueueEntry: null,
+      mergeQueueTimeline: [],
+    });
+    const openPrs = [snapshot(failureTime(0))];
+    const orchestrator = new Orchestrator(
+      makeConfig({ prCooldownSeconds: 0 }),
+      state,
+      makeGithub(openPrs, new Map([[857, livePr(857)]])),
+      [env],
+    );
+
+    try {
+      setSystemTime(start);
+      expect((await orchestrator.runPollCycle()).sessionsDispatched).toBe(1);
+      const threadId = state.getActiveSession(`${REPO}#857`)!.threadId;
+      env.threadStatus.set(threadId, "completed");
+      expect((await orchestrator.runPollCycle()).triggersFound).toBe(0);
+
+      for (const attempt of [1, 2]) {
+        setSystemTime(start + attempt * 60_000);
+        openPrs[0] = snapshot(failureTime(attempt));
+        expect((await orchestrator.runPollCycle()).triggersFound).toBe(1);
+        expect((await orchestrator.runPollCycle()).triggersFound).toBe(0);
+      }
+      expect(env.sent.map((s) => s.threadId)).toEqual([threadId, threadId]);
+      expect(env.sent[0]!.message).toContain("Tests (API 1/2)");
+
+      setSystemTime(start + 180_000);
+      openPrs[0] = snapshot(failureTime(3));
+      expect((await orchestrator.runPollCycle()).triggersFound).toBe(0);
+      expect(env.sent).toHaveLength(2);
+    } finally {
+      setSystemTime();
+      orchestrator.stop();
+      state.close();
+    }
+  });
+
+  test("zero debounce delivers webhook failures without a poll and ignores redelivery", async () => {
+    const state = new StateStore(":memory:");
+    const env = makeEnv("alpha");
+    const orchestrator = new Orchestrator(makeConfig({ prCooldownSeconds: 0 }), state, makeGithub([], new Map()), [env]);
+    const payload = {
+      action: "completed",
+      repository: { full_name: REPO },
+      check_run: {
+        name: "Lint",
+        conclusion: "failure",
+        head_sha: "sha-58",
+        completed_at: "2026-12-01T12:00:00Z",
+        pull_requests: [{ number: 58 }],
+      },
+    };
+    try {
+      await orchestrator.handleWebhook("check_run", "first", payload);
+      await waitFor(() => env.started.length > 0);
+      expect(env.started).toHaveLength(1);
+      await orchestrator.handleWebhook("check_run", "replay", payload);
+      await orchestrator.runSchedulerTick();
+      expect(env.sent).toHaveLength(0);
+    } finally {
+      orchestrator.stop();
+      state.close();
+    }
+  });
+
+  test("drops queued CI for a superseded head without recording a delivery", async () => {
+    const state = new StateStore(":memory:");
+    const env = makeEnv("alpha");
+    const orchestrator = new Orchestrator(makeConfig(), state, makeGithub([], new Map()), [env]);
+    const stale = { ...trigger(59), headSha: "old", dedupeKey: "ci:old:Lint" };
+    queue(orchestrator, stale);
+    const tick = await orchestrator.runSchedulerTick();
+    expect(tick.dispatched).toBe(0);
+    expect(tick.queued).toBe(0);
+    expect(state.getTriggerDelivery(`${REPO}#59`, stale.dedupeKey)).toBeNull();
+    orchestrator.stop();
+    state.close();
+  });
+
+  test("a webhook and poll reporting the same failure stay deduplicated even with clock skew", async () => {
+    const state = new StateStore(":memory:");
+    const env = makeEnv("alpha");
+    const completedAt = new Date(Date.now() + 1_000).toISOString();
+    const orchestrator = new Orchestrator(makeConfig(), state, makeGithub([], new Map()), [env]);
+    queue(orchestrator, { ...trigger(58), dedupeKey: "ci:sha-58:Lint", failedAt: completedAt, source: "webhook" });
+    await orchestrator.runSchedulerTick();
+    expect(env.started).toHaveLength(1);
+
+    queue(orchestrator, { ...trigger(58), dedupeKey: "ci:sha-58:Lint", failedAt: completedAt });
+    expect(state.listJobs()).toHaveLength(0);
+    orchestrator.stop();
+    state.close();
+  });
+
+  test("re-checks the user's open PRs on a base branch after another author's PR merges into it", async () => {
+    const state = new StateStore(":memory:");
+    const env = makeEnv("alpha");
+    const conflictSnapshot = (number: number, baseRefName: string, mergeable: PrSnapshot["mergeable"]): PrSnapshot => ({
+      repo: REPO,
+      number,
+      title: `PR ${number}`,
+      url: `https://github.com/${REPO}/pull/${number}`,
+      state: "OPEN",
+      isDraft: false,
+      merged: false,
+      mergeable,
+      mergeStateStatus: mergeable === "CONFLICTING" ? "DIRTY" : "UNKNOWN",
+      headRefName: `branch-${number}`,
+      headSha: `sha-${number}`,
+      headCommitCommittedAt: "2026-11-30T10:00:00Z",
+      baseRefName,
+      author: "octocat",
+      failingChecks: [],
+      unresolvedThreads: [],
+      reviews: [],
+      issueComments: [],
+      mergeQueueEntry: null,
+      mergeQueueTimeline: [],
+    });
+    const fetches: Array<string[] | undefined> = [];
+    const responses = [
+      [
+        conflictSnapshot(859, "main", "UNKNOWN"),
+        conflictSnapshot(860, "release", "CONFLICTING"),
+        { ...conflictSnapshot(861, "main", "MERGEABLE"), failingChecks: [{ name: "Lint", conclusion: "failure" }] },
+      ],
+      [conflictSnapshot(859, "main", "CONFLICTING"), conflictSnapshot(860, "release", "CONFLICTING")],
+    ];
+    const github: GitHubClient = {
+      ...makeGithub([], new Map([[859, livePr(859, { mergeable: "CONFLICTING", mergeStateStatus: "DIRTY" })]])),
+      async fetchOpenPullRequests(_author, opts) {
+        fetches.push(opts?.includeRepos);
+        return responses[Math.min(fetches.length, responses.length) - 1]!;
+      },
+    };
+    const orchestrator = new Orchestrator(makeConfig(), state, github, [env], { baseRecheckDelayMs: 1 });
+
+    const merge = {
+      action: "closed",
+      repository: { full_name: REPO },
+      pull_request: {
+        number: 852,
+        html_url: `https://github.com/${REPO}/pull/852`,
+        merged: true,
+        user: { login: "teammate" },
+        base: { ref: "main" },
+        head: { ref: "teammate/fix" },
+      },
+    };
+    await orchestrator.handleWebhook("pull_request", "delivery-1", merge);
+    await orchestrator.handleWebhook("pull_request", "delivery-2", merge);
+    await waitFor(() => state.getActiveSession(`${REPO}#859`) !== null);
+
+    expect(fetches).toEqual([[REPO], [REPO]]);
+    expect(env.started).toHaveLength(1);
+    expect(env.started[0]!.message).toContain("merge conflict");
+    expect(state.getActiveSession(`${REPO}#859`)).not.toBeNull();
+    expect(state.getActiveSession(`${REPO}#860`)).toBeNull();
+    expect(state.getActiveSession(`${REPO}#861`)).toBeNull();
+    orchestrator.stop();
+    state.close();
+  });
+
+  test("retries a failed poll once before the next interval", async () => {
+    const state = new StateStore(":memory:");
+    let calls = 0;
+    const github: GitHubClient = {
+      ...makeGithub([], new Map()),
+      async fetchOpenPullRequests() {
+        calls++;
+        throw new Error("error connecting to api.github.com");
+      },
+    };
+    const orchestrator = new Orchestrator(
+      makeConfig({ pollIntervalSeconds: 3600 }),
+      state,
+      github,
+      [makeEnv("alpha")],
+      { pollRetryDelayMs: 1 },
+    );
+    orchestrator.startPollingLoop();
+    await waitFor(() => calls >= 2);
+    await Bun.sleep(20);
+    expect(calls).toBe(2);
+    orchestrator.stop();
+    state.close();
+  });
+
+  test("records why a queued job is waiting instead of retrying silently", async () => {
+    const state = new StateStore(":memory:");
+    const env = makeEnv("alpha", { maxSessions: 1 });
+    const orchestrator = new Orchestrator(makeConfig(), state, makeGithub([], new Map()), [env]);
+    queue(orchestrator, trigger(61));
+    await orchestrator.runSchedulerTick();
+    queue(orchestrator, trigger(62));
+    await orchestrator.runSchedulerTick();
+    expect(env.started).toHaveLength(1);
+    expect(orchestrator.getStatus().queue).toMatchObject([
+      { prKey: `${REPO}#62`, deferReason: "no free session slot on any environment" },
+    ]);
+    env.threadStatus.set("alpha-thread-1", "completed");
+    expect((await orchestrator.runSchedulerTick()).dispatched).toBe(1);
+    expect(state.listJobs()).toHaveLength(0);
     orchestrator.stop();
     state.close();
   });
@@ -510,33 +739,6 @@ describe("Orchestrator", () => {
     state.close();
   });
 
-  test("sheds load after the grace period and requeues the newest session to resume", async () => {
-    const state = new StateStore(":memory:");
-    const env = makeEnv("alpha", { maxSessions: 2 });
-    const orchestrator = new Orchestrator(makeConfig(), state, makeGithub([], new Map()), [env]);
-    queue(orchestrator, trigger(30));
-    queue(orchestrator, trigger(31));
-    await orchestrator.runSchedulerTick();
-    expect(env.started).toHaveLength(2);
-
-    env.health = { reachable: true, cpus: 24, cpuBusy: 0.99, memAvailableRatio: 0.05 };
-    await orchestrator.runSchedulerTick();
-    expect(env.killed).toHaveLength(0);
-
-    const realNow = Date.now;
-    Date.now = () => realNow() + 3 * 60_000;
-    try {
-      await orchestrator.runSchedulerTick();
-    } finally {
-      Date.now = realNow;
-    }
-    expect(env.killed).toHaveLength(1);
-    expect(env.sent.at(-1)!.message).toContain("Load shedding");
-    expect(state.listJobs().map((j) => j.kind)).toEqual(["resume"]);
-    orchestrator.stop();
-    state.close();
-  });
-
   test("counts subagents and threads in unscanned projects from the host's running runs", async () => {
     const state = new StateStore(":memory:");
     const env = makeEnv("alpha", { maxSessions: 3 });
@@ -562,13 +764,13 @@ describe("Orchestrator", () => {
     state.close();
   });
 
-  test("does not shed sessions on a busy but healthy host", async () => {
+  test("leaves active sessions running during sustained overload", async () => {
     const state = new StateStore(":memory:");
     const env = makeEnv("alpha", { maxSessions: 1 });
     const orchestrator = new Orchestrator(makeConfig(), state, makeGithub([], new Map()), [env]);
     queue(orchestrator, trigger(90));
     await orchestrator.runSchedulerTick();
-    env.extraRunning = ["user-a", "user-b", "user-c"];
+    env.health = { reachable: true, cpus: 24, cpuBusy: 0.99, memAvailableRatio: 0.05 };
     const realNow = Date.now;
     try {
       await orchestrator.runSchedulerTick();
@@ -577,7 +779,9 @@ describe("Orchestrator", () => {
     } finally {
       Date.now = realNow;
     }
-    expect(env.killed).toHaveLength(0);
+    expect(state.listJobs()).toEqual([]);
+    expect(env.sent).toHaveLength(0);
+    expect(env.threadStatus.get("alpha-thread-1")).toBe("running");
     orchestrator.stop();
     state.close();
   });
@@ -684,7 +888,7 @@ describe("Orchestrator", () => {
       baseRefName: "main",
       summary: "Merge conflicts with main on sha-602",
     });
-    queue(orchestrator, trigger(602));
+    queue(orchestrator, { ...trigger(602), headSha: "sha-602-new" });
 
     const tick = await orchestrator.runSchedulerTick();
     expect(tick.dispatched).toBe(1);
@@ -803,7 +1007,7 @@ describe("Orchestrator", () => {
       baseRefName: "main",
       summary: "Merge conflicts with main on sha-604-old",
     });
-    queue(orchestrator, trigger(604));
+    queue(orchestrator, { ...trigger(604), headSha: "sha-604-new" });
 
     await orchestrator.runSchedulerTick();
     expect(env.started).toHaveLength(1);

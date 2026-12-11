@@ -57,7 +57,6 @@ export interface T3Client {
   sendMessage(threadId: string, message: string): Promise<void>;
   showThread(threadId: string): Promise<T3ThreadInfo | null>;
   cleanupSession(session: TrackedSession, config: AppConfig): Promise<void>;
-  killWorktreeProcesses(worktreePath: string): Promise<number>;
 }
 
 const TERMINAL_THREAD_STATUSES = new Set([
@@ -129,23 +128,6 @@ export class CliT3Client implements T3Client {
 
   private async pathExists(path: string): Promise<boolean> {
     return (await this.run(["test", "-e", path], { timeoutMs: 15_000 })).exitCode === 0;
-  }
-
-  async killWorktreeProcesses(worktreePath: string): Promise<number> {
-    if (!isSafeWorktreeToRemove(worktreePath, "/", this.t3BaseDir)) return 0;
-    const script = `
-root="$1"
-if [ -d /proc ]; then
-  for p in /proc/[0-9]*; do
-    cwd="$(readlink "$p/cwd" 2>/dev/null)" || continue
-    case "$cwd" in "$root"|"$root"/*) echo "\${p#/proc/}";; esac
-  done
-else
-  lsof -a -d cwd -Fn -Fp 2>/dev/null | awk -v root="$root" '/^p/{pid=substr($0,2)} /^n/{d=substr($0,2); if (d==root || index(d, root "/")==1) print pid}'
-fi | sort -u | while read -r pid; do kill -TERM "$pid" 2>/dev/null && echo "$pid"; done
-`;
-    const res = await this.run(["sh", "-c", script, "sh", worktreePath], { timeoutMs: 30_000 });
-    return res.stdout.split("\n").filter((l) => l.trim()).length;
   }
 
   async listThreads(projectPaths: string[]): Promise<ProjectThreadSummary[]> {

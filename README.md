@@ -24,14 +24,14 @@ GitHub webhooks ─┐                       ┌─► host A (local)   t3 threa
 periodic poll ───┘   (SQLite)            └─► host B (ssh)     t3 thread start/send
 ```
 
-1. **Detect.** A webhook server receives `pull_request`, review, comment, check, workflow, status and `merge_group` events in real time. A poller re-reads all your open PRs over GraphQL on an interval, so nothing is missed while the daemon was down or a webhook was dropped.
-2. **Queue.** Each actionable event becomes a trigger, deduplicated by comment/review/check id and coalesced per PR. Triggers land in a persistent SQLite job queue; merge queue failures go first.
+1. **Detect.** GitHub webhooks report PR activity as it happens. After a merge by any author, the dispatcher checks your open PRs on that base for conflicts after about 30 seconds. It checks up to three times while GitHub computes mergeability. A periodic GraphQL poll catches missed events. If a poll fails, the dispatcher retries once after a minute or runs the next scheduled poll if it comes first.
+2. **Queue.** The dispatcher groups events by PR in SQLite and prioritizes merge queue failures. Webhooks and polls share a key for each check on a commit. A later failed rerun can wake the thread again, up to three deliveries total per key.
 3. **Count real usage.** Every scheduler tick (20s) probes each host: CPU busy fraction, available memory, and the number of T3 runs executing right now across every project on that host, subagents and your own threads included (read from T3's local database with `sqlite3 -readonly`). If that count can't be read, the host takes no new work.
 4. **Dispatch.** A job goes to the host with the most free slots that has a clone of the repo:
    - If a dispatcher session already exists for the PR, it gets a follow-up message.
    - If any other thread on the PR is running or waiting on you, the job waits.
    - Otherwise a new thread starts in a fresh worktree on the PR branch, rotating across the configured models with automatic fallback.
-5. **Shed load.** A host whose CPU or memory stays past the thresholds for 2 minutes has the newest dispatched session's worktree processes stopped; that session is told to pause and is requeued to resume. Being at the session cap alone never stops anything.
+5. **Wait for capacity.** An overloaded host stops taking new sessions. Active sessions keep running. The queue in `GET /status` shows why a job is waiting.
 6. **Clean up.** When a PR merges, the thread is asked to archive itself, then the worktree and local branch are removed.
 
 Agents do not watch PRs themselves: they push, settle their thread when nothing is left to do, and end their turn; the dispatcher reopens the same thread on the next event. That is what keeps the cap meaningful.
@@ -171,11 +171,10 @@ Most scalar keys can also be set through environment variables (`GITHUB_USER`, `
 | `bun run src/cli.ts --version` | Print the installed version |
 | `bun run src/cli.ts print-config` | Effective config, secrets redacted |
 
-HTTP: `POST /webhook`, `GET /health`, `GET /status` (per-host busy/capacity, queue, sessions), `POST /poll`.
+HTTP: `POST /webhook`, `GET /health` (running version, start time and poll activity), `GET /status` (per-host busy/capacity, queue, sessions), `POST /poll`.
 
 ## Limitations
 
-- The `t3` CLI cannot interrupt a running turn, so load shedding stops the session's worktree processes and asks it to pause rather than halting the agent.
 - The running-run count reads T3 Code's internal `statev2.sqlite` schema, which can change between T3 releases. If the query stops working, that host takes no new work and a warning is logged.
 - Only PRs authored by `githubUser` are handled, and only in repos cloned on at least one host.
 

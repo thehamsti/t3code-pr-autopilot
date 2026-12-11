@@ -1,4 +1,10 @@
-import { classifySnapshot, classifyWebhookEvent, findStalledReviews, isPrIgnored } from "./classifier.ts";
+import {
+  type BaseBranchUpdate,
+  classifySnapshot,
+  classifyWebhookEvent,
+  findStalledReviews,
+  isPrIgnored,
+} from "./classifier.ts";
 import type { ExecutionEnvironment, HostHealth, TrackedThreadState } from "./environments.ts";
 import type { GitHubClient } from "./github.ts";
 import { log } from "./logger.ts";
@@ -28,7 +34,19 @@ const RESUMABLE_FAILURE_STATUSES = new Set(["failed"]);
 const MAX_AUTO_RESUMES = 3;
 const FOREIGN_SESSION_RECHECK_MS = 15 * 60_000;
 const NO_CLONE_RECHECK_MS = 60 * 60_000;
-const SHED_GRACE_MS = 2 * 60_000;
+const BUSY_THREAD_RECHECK_MS = 2 * 60_000;
+const MAX_CI_FAILURE_WAKES = 3;
+const MAX_BASE_RECHECKS = 3;
+
+interface OrchestratorTiming {
+  baseRecheckDelayMs: number;
+  pollRetryDelayMs: number;
+}
+
+const DEFAULT_TIMING: OrchestratorTiming = {
+  baseRecheckDelayMs: 30_000,
+  pollRetryDelayMs: 60_000,
+};
 
 interface PendingBatch {
   triggers: TriggerEvent[];
@@ -60,7 +78,7 @@ export interface SchedulerSummary {
 type DispatchOutcome =
   | { kind: "dispatched"; environment: string; addsBusy: boolean }
   | { kind: "deferred"; delayMs: number; reason: string }
-  | { kind: "no-capacity" }
+  | { kind: "no-capacity"; reason: string }
   | { kind: "dropped"; reason: string; droppedDedupeKeys?: string[] };
 
 export function isHostOverloaded(
@@ -87,6 +105,10 @@ export function environmentCapacity(
   return maxSessions;
 }
 
+function sessionHostFullReason(environment: string): string {
+  return `waiting for a free session slot on ${environment}, where this PR's session runs`;
+}
+
 function isDispatcherThread(thread: ProjectThreadSummary): boolean {
   return (
     thread.createdBy === "agent" &&
@@ -103,7 +125,6 @@ function linksPr(thread: ProjectThreadSummary, repo: string, prNumber: number): 
 export class Orchestrator {
   private readonly pending = new Map<string, PendingBatch>();
   private readonly environmentsByName: Map<string, ExecutionEnvironment>;
-  private readonly overloadedSince = new Map<string, number>();
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private schedulerTimer: ReturnType<typeof setInterval> | null = null;
   private polling = false;
@@ -111,14 +132,19 @@ export class Orchestrator {
   private scheduleAgain = false;
   private stopped = false;
   private lastSnapshots: EnvironmentSnapshot[] = [];
+  private readonly baseRecheckTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly timing: OrchestratorTiming;
+  private pollRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     private readonly config: AppConfig,
     private readonly state: StateStore,
     private readonly github: GitHubClient,
     private readonly environments: ExecutionEnvironment[],
+    timing: Partial<OrchestratorTiming> = {},
   ) {
     this.environmentsByName = new Map(environments.map((e) => [e.name, e]));
+    this.timing = { ...DEFAULT_TIMING, ...timing };
   }
 
   /**
@@ -167,12 +193,27 @@ export class Orchestrator {
       environments: this.environments.map((e) => ({ name: e.name, maxSessions: e.maxSessions })),
     });
 
-    const runPoll = () =>
+    const pollIntervalMs = Math.max(15, this.config.pollIntervalSeconds) * 1000;
+    const runPoll = (isRetry = false): void =>
       void this.runPollCycle().catch((err) => {
-        log.error("Poll cycle failed", { error: err instanceof Error ? err.message : String(err) });
+        const retry = !isRetry && !this.stopped && this.timing.pollRetryDelayMs < pollIntervalMs;
+        log.error("Poll cycle failed", {
+          error: err instanceof Error ? err.message : String(err),
+          retryInSeconds: retry ? this.timing.pollRetryDelayMs / 1000 : null,
+        });
+        if (!retry) return;
+        if (this.pollRetryTimer) clearTimeout(this.pollRetryTimer);
+        this.pollRetryTimer = setTimeout(() => {
+          this.pollRetryTimer = null;
+          runPoll(true);
+        }, this.timing.pollRetryDelayMs);
       });
     runPoll();
-    this.pollTimer = setInterval(runPoll, Math.max(15, this.config.pollIntervalSeconds) * 1000);
+    this.pollTimer = setInterval(() => {
+      if (this.pollRetryTimer) clearTimeout(this.pollRetryTimer);
+      this.pollRetryTimer = null;
+      runPoll();
+    }, pollIntervalMs);
     this.startScheduler();
   }
 
@@ -188,8 +229,12 @@ export class Orchestrator {
     this.stopped = true;
     if (this.pollTimer) clearInterval(this.pollTimer);
     if (this.schedulerTimer) clearInterval(this.schedulerTimer);
+    if (this.pollRetryTimer) clearTimeout(this.pollRetryTimer);
     this.pollTimer = null;
     this.schedulerTimer = null;
+    this.pollRetryTimer = null;
+    for (const timer of this.baseRecheckTimers.values()) clearTimeout(timer);
+    this.baseRecheckTimers.clear();
     for (const batch of this.pending.values()) {
       if (batch.timer) clearTimeout(batch.timer);
     }
@@ -229,13 +274,14 @@ export class Orchestrator {
     payload: Record<string, any>,
   ): Promise<void> {
     log.debug("Processing webhook event", { eventName, deliveryId });
-    const { triggers, closedPrs } = await classifyWebhookEvent(
+    const { triggers, closedPrs, baseUpdate } = await classifyWebhookEvent(
       eventName,
       payload,
       this.config,
       this.github,
     );
 
+    if (baseUpdate) this.scheduleBaseRecheck(baseUpdate, 1);
     for (const closed of closedPrs) {
       await this.handlePrClosed(closed);
     }
@@ -245,10 +291,31 @@ export class Orchestrator {
     }
   }
 
+  private isTriggerDelivered(prKey: string, trigger: TriggerEvent): boolean {
+    const delivery = this.state.getTriggerDelivery(prKey, trigger.dedupeKey);
+    if (!delivery) return false;
+    if (!trigger.failedAt || delivery.deliveries >= MAX_CI_FAILURE_WAKES) return true;
+    const failedAt = Date.parse(trigger.failedAt);
+    return !Number.isFinite(failedAt) || failedAt <= Date.parse(delivery.lastDeliveredAt);
+  }
+
+  private markTriggersDelivered(prKey: string, triggers: TriggerEvent[]): void {
+    for (const t of triggers) {
+      const deliveries = this.state.markTriggerProcessed(prKey, t.dedupeKey, t.kind, t.source, t.failedAt);
+      if (t.failedAt && deliveries === MAX_CI_FAILURE_WAKES) {
+        log.warn("CI check keeps failing on this commit; further failures will not wake the thread until a new commit", {
+          prKey,
+          check: t.summary,
+          wakes: MAX_CI_FAILURE_WAKES,
+        });
+      }
+    }
+  }
+
   enqueueTrigger(trigger: TriggerEvent, immediate = false): void {
     if (isPrIgnored(trigger.repo, trigger.prNumber, this.config)) return;
     const prKey = makePrKey(trigger.repo, trigger.prNumber);
-    if (this.state.hasProcessedTrigger(prKey, trigger.dedupeKey)) return;
+    if (this.isTriggerDelivered(prKey, trigger)) return;
 
     let batch = this.pending.get(prKey);
     if (!batch) {
@@ -269,7 +336,7 @@ export class Orchestrator {
 
     if (batch.timer) clearTimeout(batch.timer);
     batch.timer = null;
-    if (immediate || this.config.debounceMs <= 0) return;
+    if (immediate) return;
 
     batch.timer = setTimeout(() => {
       if (this.flushPrBatch(prKey)) this.kickScheduler();
@@ -282,7 +349,7 @@ export class Orchestrator {
     if (!batch) return false;
     if (batch.timer) clearTimeout(batch.timer);
 
-    const fresh = batch.triggers.filter((t) => !this.state.hasProcessedTrigger(prKey, t.dedupeKey));
+    const fresh = batch.triggers.filter((t) => !this.isTriggerDelivered(prKey, t));
     if (fresh.length === 0) return false;
 
     const first = fresh[0]!;
@@ -459,50 +526,9 @@ export class Orchestrator {
     return { snapshots, trackedStatesByEnv };
   }
 
-  private async shedOverload(snapshots: EnvironmentSnapshot[]): Promise<void> {
-    for (const snap of snapshots) {
-      const overloaded =
-        snap.busyThreads.length > 0 && isHostOverloaded(snap.health, this.config);
-      if (!overloaded) {
-        this.overloadedSince.delete(snap.name);
-        continue;
-      }
-      const since = this.overloadedSince.get(snap.name) ?? Date.now();
-      this.overloadedSince.set(snap.name, since);
-      if (Date.now() - since < SHED_GRACE_MS) continue;
-
-      const victim = [...snap.busyThreads].sort((a, b) =>
-        b.lastDispatchedAt.localeCompare(a.lastDispatchedAt),
-      )[0];
-      const env = this.environmentsByName.get(snap.name);
-      if (!victim?.worktreePath || !env) continue;
-
-      const killed = await env.t3.killWorktreeProcesses(victim.worktreePath);
-      log.warn("Environment overloaded; stopped heavy processes in the newest session's worktree", {
-        environment: snap.name,
-        cpuBusy: Number(snap.health.cpuBusy.toFixed(2)),
-        memAvailableRatio: Number(snap.health.memAvailableRatio.toFixed(2)),
-        prKey: victim.prKey,
-        threadId: victim.threadId,
-        processesSignalled: killed,
-      });
-      await env.t3.sendMessage(
-        victim.threadId,
-        [
-          "Load shedding by t3code-pr-autopilot: this host is overloaded, so the test/build processes in your worktree were stopped.",
-          "Stop work now and end your turn without restarting them. The scheduler will resume this thread with a follow-up message once a slot frees up.",
-        ].join("\n"),
-      );
-      const session = this.state.getActiveSession(victim.prKey);
-      if (session) this.enqueueResume(session, "load shedding", SHED_GRACE_MS);
-      this.overloadedSince.set(snap.name, Date.now());
-    }
-  }
-
   private async schedulerTick(): Promise<SchedulerSummary> {
     const { snapshots, trackedStatesByEnv } = await this.snapshotEnvironments();
     this.lastSnapshots = snapshots;
-    if (!this.config.dryRun) await this.shedOverload(snapshots);
 
     let dispatched = 0;
     const nowIso = new Date().toISOString();
@@ -520,15 +546,16 @@ export class Orchestrator {
               s.busyThreads.some((bt) => bt.prKey === job.prKey),
           ),
       );
-      if (!anySlot && !existingIsBusy) continue;
-
-      const outcome = await this.dispatchJob(job, snapshots, trackedStatesByEnv).catch(
-        (err): DispatchOutcome => ({
-          kind: "deferred",
-          delayMs: 5 * 60_000,
-          reason: err instanceof Error ? err.message.slice(0, 300) : String(err),
-        }),
-      );
+      const outcome: DispatchOutcome =
+        !anySlot && !existingIsBusy
+          ? { kind: "no-capacity", reason: "no free session slot on any environment" }
+          : await this.dispatchJob(job, snapshots, trackedStatesByEnv).catch(
+              (err): DispatchOutcome => ({
+                kind: "deferred",
+                delayMs: 5 * 60_000,
+                reason: err instanceof Error ? err.message.slice(0, 300) : String(err),
+              }),
+            );
 
       if (outcome.kind === "dispatched") {
         if (job.kind === "triggers") {
@@ -548,6 +575,11 @@ export class Orchestrator {
           new Date(Date.now() + outcome.delayMs).toISOString(),
           outcome.reason,
         );
+      } else if (outcome.kind === "no-capacity") {
+        if (job.deferReason !== outcome.reason) {
+          log.info("Queued PR job is waiting for capacity", { prKey: job.prKey, reason: outcome.reason });
+          this.state.deferJob(job.prKey, job.notBefore, outcome.reason);
+        }
       } else if (outcome.kind === "dropped") {
         log.info("Dropped queued PR job", { prKey: job.prKey, reason: outcome.reason });
         if (outcome.droppedDedupeKeys) {
@@ -608,6 +640,7 @@ export class Orchestrator {
       const liveIsClean =
         livePr.mergeable === "MERGEABLE" && livePr.mergeStateStatus !== "DIRTY";
       const activeTriggers = job.triggers.filter((t) => {
+        if (t.kind === "ci_failure" && t.headSha) return t.headSha === livePr.headSha;
         if (t.kind !== "merge_conflict") return true;
         if (liveIsClean) return false;
         if (t.headSha && livePr.headSha && t.headSha !== livePr.headSha) return false;
@@ -619,7 +652,7 @@ export class Orchestrator {
       if (activeTriggers.length === 0) {
         return {
           kind: "dropped",
-          reason: "merge conflict already resolved",
+          reason: "queued triggers no longer apply to the current PR head",
           droppedDedupeKeys: job.triggers.map((t) => t.dedupeKey),
         };
       }
@@ -682,7 +715,12 @@ export class Orchestrator {
           a.snap.busy / Math.max(1, a.snap.capacity) - b.snap.busy / Math.max(1, b.snap.capacity) ||
           a.snap.health.cpuBusy - b.snap.health.cpuBusy,
       )[0];
-    if (!target) return { kind: "no-capacity" };
+    if (!target) {
+      return {
+        kind: "no-capacity",
+        reason: `no free session slot on ${candidates.map((c) => c.env.name).join(", ")}, the environments with a clone`,
+      };
+    }
 
     return this.startNewSession(activeJob, target.env, target.projectPath, pr);
   }
@@ -759,7 +797,7 @@ export class Orchestrator {
       !BUSY_THREAD_STATUSES.has(trackedState.status) &&
       !this.hasSlot(snap)
     ) {
-      return { kind: "no-capacity" };
+      return { kind: "no-capacity", reason: sessionHostFullReason(env.name) };
     }
 
     const thread = this.config.dryRun ? null : await env.t3.showThread(existing.threadId);
@@ -777,7 +815,7 @@ export class Orchestrator {
       existing.mode === "full-send" || job.mode === "full-send" ? "full-send" : "full-stop";
     const threadBusy = Boolean(thread && BUSY_THREAD_STATUSES.has(thread.status));
     if (threadBusy && job.kind === "resume") {
-      return { kind: "deferred", delayMs: SHED_GRACE_MS, reason: "thread still running" };
+      return { kind: "deferred", delayMs: BUSY_THREAD_RECHECK_MS, reason: "thread still running" };
     }
 
     if (!threadBusy) {
@@ -788,7 +826,7 @@ export class Orchestrator {
           return { kind: "deferred", delayMs: cooldownMs - elapsedMs, reason: "PR cooldown" };
         }
       }
-      if (!this.hasSlot(snap)) return { kind: "no-capacity" };
+      if (!this.hasSlot(snap)) return { kind: "no-capacity", reason: sessionHostFullReason(env.name) };
     }
 
     const message =
@@ -837,9 +875,7 @@ export class Orchestrator {
       updatedAt: nowIso,
       lastDispatchedAt: nowIso,
     });
-    for (const t of job.triggers) {
-      this.state.markTriggerProcessed(existing.prKey, t.dedupeKey, t.kind, t.source);
-    }
+    this.markTriggersDelivered(existing.prKey, job.triggers);
     log.info("Sent message to existing T3 session", {
       prKey: existing.prKey,
       environment: env.name,
@@ -942,9 +978,7 @@ export class Orchestrator {
           lastDispatchedAt: nowIso,
           cleanedUpAt: null,
         });
-        for (const t of job.triggers) {
-          this.state.markTriggerProcessed(job.prKey, t.dedupeKey, t.kind, t.source);
-        }
+        this.markTriggersDelivered(job.prKey, job.triggers);
         log.info("T3 Code session started", {
           prKey: job.prKey,
           environment: env.name,
@@ -1011,13 +1045,80 @@ export class Orchestrator {
     return true;
   }
 
+  private enqueueSnapshotTriggers(
+    prs: PrSnapshot[],
+    onlyKind?: TriggerEvent["kind"],
+  ): { prKeys: Set<string>; triggersFound: number } {
+    const prKeys = new Set<string>();
+    let triggersFound = 0;
+    for (const pr of prs) {
+      const prKey = makePrKey(pr.repo, pr.number);
+      const queuedKeys = new Set(this.state.getJob(prKey)?.triggers.map((t) => t.dedupeKey));
+      for (const t of classifySnapshot(pr, this.config)) {
+        if (onlyKind && t.kind !== onlyKind) continue;
+        if (queuedKeys.has(t.dedupeKey) || this.isTriggerDelivered(prKey, t)) continue;
+        triggersFound++;
+        this.enqueueTrigger(t, true);
+        prKeys.add(prKey);
+      }
+    }
+    for (const prKey of prKeys) this.flushPrBatch(prKey);
+    return { prKeys, triggersFound };
+  }
+
+  private scheduleBaseRecheck(update: BaseBranchUpdate, attempt: number): void {
+    if (this.stopped) return;
+    const key = `${update.repo.toLowerCase()}:${update.baseRefName}`;
+    if (this.baseRecheckTimers.has(key)) return;
+    this.baseRecheckTimers.set(
+      key,
+      setTimeout(() => {
+        this.baseRecheckTimers.delete(key);
+        void this.recheckBase(update, attempt).catch((err) => {
+          log.warn("Base branch re-check failed", {
+            repo: update.repo,
+            baseRefName: update.baseRefName,
+            error: err instanceof Error ? err.message.slice(0, 200) : String(err),
+          });
+        });
+      }, this.timing.baseRecheckDelayMs),
+    );
+  }
+
+  private async recheckBase(update: BaseBranchUpdate, attempt: number): Promise<void> {
+    const prs = (
+      await this.github.fetchOpenPullRequests(this.config.githubUser, {
+        maxOpenPrs: 0,
+        includeRepos: [update.repo],
+      })
+    ).filter(
+      (pr) =>
+        pr.repo.toLowerCase() === update.repo.toLowerCase() &&
+        pr.baseRefName === update.baseRefName &&
+        (!pr.isDraft || this.config.includeDrafts) &&
+        !isPrIgnored(pr.repo, pr.number, this.config),
+    );
+    if (this.stopped) return;
+    const { triggersFound } = this.enqueueSnapshotTriggers(prs, "merge_conflict");
+    const pending = prs.filter((pr) => pr.mergeable === "UNKNOWN" && pr.mergeStateStatus !== "DIRTY");
+    log.info("Re-checked open PRs after their base branch moved", {
+      repo: update.repo,
+      baseRefName: update.baseRefName,
+      attempt,
+      prsChecked: prs.length,
+      triggersFound,
+      mergeabilityPending: pending.length,
+    });
+    if (pending.length > 0 && attempt < MAX_BASE_RECHECKS) this.scheduleBaseRecheck(update, attempt + 1);
+    if (triggersFound > 0) this.kickScheduler();
+  }
+
   async runPollCycle(): Promise<PollSummary> {
     if (this.polling) {
       return { openPrsChecked: 0, triggersFound: 0, sessionsDispatched: 0, sessionsCleanedUp: 0 };
     }
 
     this.polling = true;
-    let triggersFound = 0;
     let sessionsCleanedUp = 0;
 
     try {
@@ -1026,25 +1127,12 @@ export class Orchestrator {
         maxOpenPrs: this.config.maxOpenPrs,
         includeRepos: this.config.includeRepos,
       });
-      const openPrKeys = new Set<string>();
-      const prKeysToFlush = new Set<string>();
-
-      for (const pr of openPrs) {
-        const prKey = makePrKey(pr.repo, pr.number);
-        openPrKeys.add(prKey);
-        const queuedKeys = new Set(this.state.getJob(prKey)?.triggers.map((t) => t.dedupeKey));
-        for (const t of classifySnapshot(pr, this.config)) {
-          if (queuedKeys.has(t.dedupeKey) || this.state.hasProcessedTrigger(prKey, t.dedupeKey)) continue;
-          triggersFound++;
-          this.enqueueTrigger(t, true);
-          prKeysToFlush.add(prKey);
-        }
-      }
-      for (const prKey of prKeysToFlush) this.flushPrBatch(prKey);
+      const openPrKeys = new Set(openPrs.map((pr) => makePrKey(pr.repo, pr.number)));
+      const { prKeys, triggersFound } = this.enqueueSnapshotTriggers(openPrs);
 
       let stalledReviewsRerequested = 0;
       for (const pr of openPrs) {
-        if (prKeysToFlush.has(makePrKey(pr.repo, pr.number))) continue;
+        if (prKeys.has(makePrKey(pr.repo, pr.number))) continue;
         stalledReviewsRerequested += await this.rerequestStalledReviews(pr);
       }
 
