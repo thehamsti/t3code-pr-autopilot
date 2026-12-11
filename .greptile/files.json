@@ -1,0 +1,12 @@
+{
+  "files": [
+    {
+      "path": "README.md",
+      "description": "How the dispatcher detects PR events, queues jobs, counts host usage, dispatches T3 sessions, sheds load, and self-updates; includes the configuration reference"
+    },
+    {
+      "path": "config.example.json",
+      "description": "Example configuration showing environments, models, prompts, and thresholds"
+    }
+  ]
+}
