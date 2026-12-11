@@ -9,6 +9,41 @@ import {
 import type { PrSnapshot } from "../src/types.ts";
 
 describe("parseGraphqlPrNode", () => {
+  test("reads the workflow and failure times for check runs and commit statuses", async () => {
+    const completedAt = "2026-12-11T18:00:00Z";
+    const createdAt = "2026-12-11T18:05:00Z";
+    const contexts = {
+      nodes: [
+        {
+          __typename: "CheckRun",
+          name: "Test",
+          conclusion: "FAILURE",
+          completedAt,
+          checkSuite: { workflowRun: { workflow: { name: "CI" } } },
+        },
+        { __typename: "StatusContext", context: "deploy", state: "ERROR", createdAt },
+      ],
+    };
+    const node = {
+      repository: { nameWithOwner: "acme/widgets" },
+      number: 42,
+      commits: { nodes: [{ commit: { statusCheckRollup: { contexts } } }] },
+    };
+    const client = new GhCliGitHubClient({
+      exec: async (cmd) => {
+        const query = cmd.find((arg) => arg.startsWith("query="))!;
+        expect(query).toMatch(/on CheckRun[^}]+completedAt[^}]+workflowRun/);
+        expect(query).toMatch(/on StatusContext[^}]+createdAt/);
+        return { exitCode: 0, stdout: JSON.stringify({ data: { search: { nodes: [node] } } }), stderr: "" };
+      },
+    });
+    const [pr] = await client.fetchOpenPullRequests("octocat");
+    expect(pr!.failingChecks).toMatchObject([
+      { name: "Test", workflowName: "CI", completedAt },
+      { name: "deploy", completedAt: createdAt },
+    ]);
+  });
+
   test("parses mergeable and mergeStateStatus from GraphQL pull request nodes", () => {
     const snapshot = parseGraphqlPrNode({
       id: "PR_123",

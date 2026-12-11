@@ -103,11 +103,14 @@ query OpenAuthorPRs($q: String!, $cursor: String) {
                       name
                       conclusion
                       detailsUrl
+                      completedAt
+                      checkSuite { workflowRun { workflow { name } } }
                     }
                     ... on StatusContext {
                       context
                       state
                       targetUrl
+                      createdAt
                     }
                   }
                 }
@@ -279,6 +282,7 @@ function extractFailingChecks(rollup: any): CheckFailureInfo[] {
           conclusion: conclusion.toLowerCase(),
           detailsUrl: node.detailsUrl ?? undefined,
           workflowName: node.checkSuite?.workflowRun?.workflow?.name ?? undefined,
+          completedAt: node.completedAt ?? undefined,
         });
       }
     } else if (node.__typename === "StatusContext") {
@@ -288,6 +292,7 @@ function extractFailingChecks(rollup: any): CheckFailureInfo[] {
           name: String(node.context ?? "unknown-status"),
           conclusion: state.toLowerCase(),
           detailsUrl: node.targetUrl ?? undefined,
+          completedAt: node.createdAt ?? undefined,
         });
       }
     }

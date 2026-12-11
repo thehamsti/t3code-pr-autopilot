@@ -1,4 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import packageJson from "../package.json";
 import { log } from "./logger.ts";
 import type { StateStore } from "./state.ts";
 import type { AppConfig } from "./types.ts";
@@ -45,6 +46,7 @@ export function startWebhookServer(
         return Response.json({
           ok: true,
           startedAt,
+          version: packageJson.version,
           githubUser: config.githubUser,
           dryRun: config.dryRun,
           webhooks: {

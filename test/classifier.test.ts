@@ -311,6 +311,38 @@ describe("classifyWebhookEvent", () => {
     expect(res.closedPrs[0]!.prNumber).toBe(796);
   });
 
+  test("a merged PR from any author reports that its base branch moved", async () => {
+    const merged = (login: string, mergedFlag: boolean) =>
+      classifyWebhookEvent(
+        "pull_request",
+        {
+          action: "closed",
+          repository: { full_name: "acme/widgets" },
+          pull_request: {
+            number: 852,
+            html_url: "https://github.com/acme/widgets/pull/852",
+            merged: mergedFlag,
+            user: { login },
+            base: { ref: "main" },
+            head: { ref: "teammate/fix" },
+          },
+        },
+        makeConfig(),
+        fakeGithub(),
+      );
+
+    const teammate = await merged("teammate", true);
+    expect(teammate.baseUpdate).toEqual({ repo: "acme/widgets", baseRefName: "main" });
+    expect(teammate.closedPrs).toEqual([]);
+    expect(teammate.triggers).toEqual([]);
+
+    const own = await merged("octocat", true);
+    expect(own.baseUpdate).toEqual({ repo: "acme/widgets", baseRefName: "main" });
+    expect(own.closedPrs).toHaveLength(1);
+
+    expect((await merged("teammate", false)).baseUpdate).toBeUndefined();
+  });
+
   test("handles check_run failure on merge queue branch -> full-send", async () => {
     const res = await classifyWebhookEvent(
       "check_run",
@@ -406,6 +438,32 @@ describe("classifyWebhookEvent", () => {
     const webhookKeys = [...(await failedCheckRun("Check")).triggers, ...status.triggers].map((t) => t.dedupeKey).sort();
     expect(webhookKeys).toEqual(["ci:abc1234567890:Check", "ci:abc1234567890:ci/external"]);
     expect(polled).toEqual(webhookKeys);
+  });
+
+  test("webhook and poll CI failures carry when the check failed, so a rerun's failure is told apart", async () => {
+    const webhook = await classifyWebhookEvent(
+      "check_run",
+      {
+        action: "completed",
+        repository: { full_name: "acme/widgets" },
+        check_run: {
+          name: "Check",
+          conclusion: "failure",
+          head_sha: "abc1234567890",
+          completed_at: "2026-12-11T17:55:30Z",
+          check_suite: { head_branch: "fix/mq", head_sha: "abc1234567890", pull_requests: [{ number: 796 }] },
+          pull_requests: [{ number: 796 }],
+        },
+      },
+      makeConfig(),
+      fakeGithub(),
+    );
+    const polled = classifySnapshot(
+      makeSnapshot({ failingChecks: [{ name: "Check", conclusion: "failure", completedAt: "2026-12-11T17:55:30Z" }] }),
+      makeConfig(),
+    ).filter((t) => t.kind === "ci_failure");
+    expect(webhook.triggers.map((t) => t.failedAt)).toEqual(["2026-12-11T17:55:30Z"]);
+    expect(polled.map((t) => t.failedAt)).toEqual(["2026-12-11T17:55:30Z"]);
   });
 
   test("a different check failing later on the same commit gets its own key", async () => {

@@ -269,6 +269,7 @@ export function classifySnapshot(pr: PrSnapshot, config: AppConfig): TriggerEven
       details: `- ${check.workflowName ? `[${check.workflowName}] ` : ""}${check.name}: ${check.conclusion}${check.detailsUrl ? ` (${check.detailsUrl})` : ""}`,
       url: check.detailsUrl ?? pr.url,
       occurredAt: new Date().toISOString(),
+      failedAt: check.completedAt,
     });
   }
 
@@ -466,9 +467,15 @@ export function findStalledReviews(
   return stalled;
 }
 
+export interface BaseBranchUpdate {
+  repo: string;
+  baseRefName: string;
+}
+
 export interface WebhookClassificationResult {
   triggers: TriggerEvent[];
   closedPrs: PrClosedEvent[];
+  baseUpdate?: BaseBranchUpdate;
 }
 
 function isUsersPr(author: string | undefined, config: AppConfig): boolean {
@@ -496,22 +503,23 @@ export async function classifyWebhookEvent(
   // 1. pull_request (closed/merged, dequeued from merge queue)
   if (eventName === "pull_request") {
     const pr = payload.pull_request;
-    if (!pr || !isUsersPr(pr.user?.login, config)) {
-      return { triggers, closedPrs };
-    }
-
+    if (!pr) return { triggers, closedPrs };
     if (payload.action === "closed") {
-      closedPrs.push({
-        repo,
-        prNumber: pr.number,
-        prUrl: pr.html_url,
-        merged: Boolean(pr.merged),
-        headRefName: pr.head?.ref,
-        source: "webhook",
-      });
-      return { triggers, closedPrs };
+      if (isUsersPr(pr.user?.login, config)) {
+        closedPrs.push({
+          repo,
+          prNumber: pr.number,
+          prUrl: pr.html_url,
+          merged: Boolean(pr.merged),
+          headRefName: pr.head?.ref,
+          source: "webhook",
+        });
+      }
+      const baseUpdate = pr.merged && pr.base?.ref ? { repo, baseRefName: pr.base.ref } : undefined;
+      return { triggers, closedPrs, baseUpdate };
     }
 
+    if (!isUsersPr(pr.user?.login, config)) return { triggers, closedPrs };
     if (isPrIgnored(repo, pr.number, config)) {
       return { triggers, closedPrs };
     }
@@ -793,6 +801,7 @@ export async function classifyWebhookEvent(
         details: `Check: ${cr.name}\nConclusion: ${cr.conclusion}${isMq ? `\nMerge queue branch: ${headBranch}` : ""}${cr.html_url ? `\nURL: ${cr.html_url}` : ""}`,
         url: cr.html_url ?? pr.url,
         occurredAt: cr.completed_at ?? now,
+        failedAt: isMq ? undefined : cr.completed_at,
       });
     }
     return { triggers, closedPrs };
@@ -836,6 +845,7 @@ export async function classifyWebhookEvent(
         details: `Workflow: ${wf.name}\nEvent: ${wf.event}\nConclusion: ${wf.conclusion}${wf.html_url ? `\nURL: ${wf.html_url}` : ""}`,
         url: wf.html_url ?? pr.url,
         occurredAt: wf.updated_at ?? now,
+        failedAt: isMq ? undefined : wf.updated_at,
       });
     }
     return { triggers, closedPrs };
@@ -880,6 +890,7 @@ export async function classifyWebhookEvent(
         details: `Check suite: ${appName}\nConclusion: ${cs.conclusion}${isMq ? `\nMerge queue branch: ${headBranch}` : ""}`,
         url: pr.url,
         occurredAt: cs.updated_at ?? now,
+        failedAt: isMq ? undefined : cs.updated_at,
       });
     }
     return { triggers, closedPrs };
@@ -927,6 +938,7 @@ export async function classifyWebhookEvent(
         details: `Context: ${context}\nState: ${state}\nDescription: ${payload.description ?? ""}${payload.target_url ? `\nURL: ${payload.target_url}` : ""}`,
         url: payload.target_url ?? pr.url,
         occurredAt: payload.updated_at ?? now,
+        failedAt: isMq ? undefined : payload.created_at ?? payload.updated_at,
       });
     }
     return { triggers, closedPrs };

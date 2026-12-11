@@ -6,6 +6,11 @@ import type { ActionMode, TrackedSession, TriggerEvent, TriggerKind } from "./ty
 
 export type JobKind = "triggers" | "resume";
 
+export interface TriggerDelivery {
+  lastDeliveredAt: string;
+  deliveries: number;
+}
+
 export interface PrJob {
   prKey: string;
   repo: string;
@@ -135,6 +140,7 @@ export class StateStore {
         kind TEXT NOT NULL,
         source TEXT NOT NULL,
         created_at TEXT NOT NULL,
+        deliveries INTEGER NOT NULL DEFAULT 1,
         PRIMARY KEY (pr_key, dedupe_key)
       );
 
@@ -171,6 +177,7 @@ export class StateStore {
       CREATE INDEX IF NOT EXISTS idx_processed_triggers_created ON processed_triggers(created_at);
       CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_received ON webhook_deliveries(received_at);
     `);
+    this.addColumnIfMissing("processed_triggers", "deliveries", "deliveries INTEGER NOT NULL DEFAULT 1");
     this.addColumnIfMissing("pr_sessions", "environment", `environment TEXT NOT NULL DEFAULT '${hostname().replaceAll("'", "")}'`);
   }
 
@@ -239,13 +246,13 @@ export class StateStore {
     );
   }
 
-  hasProcessedTrigger(prKey: string, dedupeKey: string): boolean {
+  getTriggerDelivery(prKey: string, dedupeKey: string): TriggerDelivery | null {
     const row = this.db
-      .query<{ dedupe_key: string }, [string, string]>(
-        "SELECT dedupe_key FROM processed_triggers WHERE pr_key = ? AND dedupe_key = ?",
+      .query<{ created_at: string; deliveries: number }, [string, string]>(
+        "SELECT created_at, deliveries FROM processed_triggers WHERE pr_key = ? AND dedupe_key = ?",
       )
       .get(prKey, dedupeKey);
-    return Boolean(row);
+    return row ? { lastDeliveredAt: row.created_at, deliveries: row.deliveries } : null;
   }
 
   markTriggerProcessed(
@@ -253,12 +260,20 @@ export class StateStore {
     dedupeKey: string,
     kind: TriggerKind,
     source: "webhook" | "poll",
-  ): void {
-    this.db.run(
-      `INSERT OR IGNORE INTO processed_triggers (pr_key, dedupe_key, kind, source, created_at)
-       VALUES (?, ?, ?, ?, ?)`,
-      [prKey, dedupeKey, kind, source, new Date().toISOString()],
-    );
+    failedAt?: string,
+  ): number {
+    const now = new Date();
+    const failureTime = failedAt ? Date.parse(failedAt) : NaN;
+    const deliveredAt = failureTime > now.getTime() ? new Date(failureTime) : now;
+    return this.db.query<{ deliveries: number }, [string, string, string, string, string]>(
+      `INSERT INTO processed_triggers (pr_key, dedupe_key, kind, source, created_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(pr_key, dedupe_key) DO UPDATE SET
+         source = excluded.source,
+         created_at = excluded.created_at,
+         deliveries = processed_triggers.deliveries + 1
+       RETURNING deliveries`,
+    ).get(prKey, dedupeKey, kind, source, deliveredAt.toISOString())!.deliveries;
   }
 
   getSession(prKey: string): TrackedSession | null {
