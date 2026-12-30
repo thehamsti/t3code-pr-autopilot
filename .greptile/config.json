@@ -1,0 +1,52 @@
+{
+  "strictness": 2,
+  "commentTypes": ["logic", "syntax"],
+  "autoReview": ["open", "push"],
+  "triggerOnDrafts": false,
+  "excludeAuthors": ["dependabot[bot]", "renovate[bot]"],
+  "ignorePatterns": "bun.lock\nassets/**",
+  "statusCheck": true,
+  "rules": [
+    {
+      "id": "never-message-user-threads",
+      "rule": "The dispatcher may only send messages to T3 threads it created itself (agent-created, title prefixed with [PR full-stop] or [MQ full-send]). Flag any path that could send to, adopt, interrupt, or count as its own a thread created by a user or another tool.",
+      "scope": ["src/orchestrator.ts", "src/t3.ts"],
+      "severity": "high"
+    },
+    {
+      "id": "cap-uses-host-wide-runs",
+      "rule": "Per-host capacity must be decided from every T3 run executing on that host (subagents and user threads included), and a host whose run count cannot be read must get no new work. Flag changes that count only dispatcher sessions or that fail open.",
+      "scope": ["src/orchestrator.ts", "src/environments.ts"],
+      "severity": "high"
+    },
+    {
+      "id": "agents-do-not-watch",
+      "rule": "Every message sent to an agent must keep the dispatcher rule telling it not to watch, poll, or sleep on the PR and to end its turn after pushing. Flag prompt changes that drop or weaken it.",
+      "scope": ["src/prompts.ts"],
+      "severity": "high"
+    },
+    {
+      "id": "shell-safety",
+      "rule": "Arguments that reach a remote shell over SSH or `sh -c` must be passed as separate argv entries or quoted with shellQuote; never interpolate PR titles, branch names, paths, or other GitHub-controlled text into a shell string.",
+      "scope": ["src/environments.ts", "src/t3.ts", "src/update.ts"],
+      "severity": "high"
+    },
+    {
+      "id": "destructive-git-is-scoped",
+      "rule": "Worktree removal, branch deletion, and process killing must stay limited to paths under the environment's T3 worktrees directory (isSafeWorktreeToRemove) and never touch a repo's primary checkout or protected branches.",
+      "scope": ["src/t3.ts"],
+      "severity": "high"
+    },
+    {
+      "id": "no-secrets-in-logs",
+      "rule": "Never log or print webhookSecret, adminToken, bearer tokens, or raw webhook payloads that may contain them.",
+      "severity": "high"
+    },
+    {
+      "id": "tests-for-behavior",
+      "rule": "Behavior changes to scheduling, classification, prompts, webhooks, or self-update need a regression test in test/.",
+      "scope": ["src/**"],
+      "severity": "medium"
+    }
+  ]
+}
